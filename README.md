@@ -80,7 +80,7 @@ Each option is optional.
 <summary>Install with mise instead</summary>
 
 ```sh
-mise use -g github:EzraCerpac/dots@0.5.1
+mise use -g github:EzraCerpac/dots@0.5.2
 ```
 
 `dots --version` prints the version and how it was installed.
@@ -118,10 +118,10 @@ Once they are declared, `dots up` installs and updates them through mise.
 
 ## Start
 
-```sh
-dots init
-dots up
-```
+If you used the installer in a terminal, run the last `Next:` command it printed.
+Without a terminal, run the command the installer printed.
+If you installed directly with mise, Cargo or Homebrew, run `dots init`.
+After a manual `dots init`, follow its `Next:` command to run your first update.
 
 `dots init` creates a configuration in mise's configuration directory, normally `~/.config/mise`, and when there is no Git repository, one on branches `main` and `dev`.
 It keeps an existing `config.toml` and only adds what `dots` needs.

@@ -829,7 +829,10 @@ It runs mise's remote bootstrap on `HOST` over SSH, which installs mise there, a
 `P` must be listed in `dots_profiles`.
 The source is `dots_source_repo`, or else the `origin` URL; with neither, it exits 2.
 **Changed from 0.3.5:** the source can be a Git URL.
-On 2026.11.9, `mise bootstrap remote --help` accepts a URL for `--adopt`; a real remote enrollment from a URL has not been verified.
+With dots 0.5.2 and mise 2026.11.11,
+an SSH enrollment in a Debian 12 container installed mise on the target,
+adopted the expected SSH Git URL and applied a profile-specific dotfile.
+The profile's `pre-dotfiles` hook saved the selected profile for later runs.
 
 As in 0.4.0, `dots remote` does not touch the target's history settings.
 When history is enabled on the target, mise keeps tracked files unencrypted, in plaintext, in the target's local history.

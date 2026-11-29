@@ -111,7 +111,8 @@ The Homebrew formula installs Git but not mise, so install mise as well.
 </details>
 
 `dots` runs on macOS and Linux, including WSL, and needs Git and mise 2026.11.8 or newer; when mise reports an older version, `dots` stops and prints the command that updates it.
-Sharing changes needs [gitleaks](https://github.com/gitleaks/gitleaks), and encrypted settings need [age](https://age-encryption.org).
+Sharing changes needs Git 2.43 or newer and [gitleaks](https://github.com/gitleaks/gitleaks),
+and encrypted settings need [age](https://age-encryption.org).
 A `config.toml` that `dots init` creates declares both in `[tools]`; `init` does not add them to an existing one, so there declare only the ones that are missing and keep any valid declaration already there.
 Once they are declared, `dots up` installs and updates them through mise.
 [Platforms and programs](docs/contract.md#platforms-and-programs) lists what each action needs.
@@ -161,7 +162,7 @@ Machine-local files stay out of the repository, and encrypted settings history l
 - [`dots restore`](docs/contract.md#dots-restore---initialize-history) fetches those settings back onto this machine.
 - [`dots bundle`](docs/contract.md#dots-bundle) encrypts private values that [`dots bootstrap`](docs/contract.md#dots-bootstrap) needs to set up a machine.
 - [`dots remote HOST --profile P`](docs/contract.md#dots-remote) runs mise's remote bootstrap over SSH from your configuration's repository.
-  A real enrollment through it has not been verified; to set up another machine, run the installer with `--from` on that machine.
+  To start setup on the new machine itself, run the installer there with `--from`.
 
 ## Why dots
 

@@ -16,15 +16,15 @@ pub(super) fn with_published(
     local: &str,
     published: Option<&str>,
     label: &str,
-) -> io::Result<String> {
+) -> io::Result<(String, Vec<PathBuf>)> {
     let Some(published) = published else {
-        return Ok(local.into());
+        return Ok((local.into(), Vec::new()));
     };
     if scratch.git.ancestor(published, local)? {
-        return Ok(local.into());
+        return Ok((local.into(), Vec::new()));
     }
     if scratch.git.ancestor(local, published)? {
-        return Ok(published.into());
+        return Ok((published.into(), Vec::new()));
     }
     let git = scratch
         .live
@@ -39,8 +39,9 @@ pub(super) fn with_published(
     // even if the resulting mode still comes from the local side.
     let neutral = git.output(args.into_iter().chain(["--messages", local, published]))?;
     let (mut tree, rows) = merge_output(&neutral)?;
+    let mut conflicts = BTreeSet::new();
     if !neutral.status.success() {
-        let (binaries, renames) = classify_conflicts(rows, [local, published])?;
+        let (binaries, renames) = classify_conflicts(rows, [local, published], &mut conflicts)?;
         let favored = git.output(args.into_iter().chain([
             "--name-only",
             "--no-messages",
@@ -69,6 +70,7 @@ pub(super) fn with_published(
                 roots.insert(rename.original);
             }
         }
+        conflicts.extend(roots.iter().cloned());
         let includes = |path: &Path| roots.iter().any(|root| path.starts_with(root));
         let mut index = Vec::new();
         if !remaining.is_empty() || !binaries.is_empty() {
@@ -105,11 +107,12 @@ pub(super) fn with_published(
             git.id(["write-tree"])?
         };
     }
-    scratch.git.commit(
+    let merged = scratch.git.commit(
         &tree,
         &[local, published],
         &format!("Merge published {label}"),
-    )
+    )?;
+    Ok((merged, conflicts.into_iter().collect()))
 }
 
 fn merge_output(
@@ -132,10 +135,13 @@ struct SuggestedRename {
 fn classify_conflicts<'a>(
     mut rows: impl Iterator<Item = &'a [u8]>,
     parents: [&str; 2],
+    conflicts: &mut BTreeSet<PathBuf>,
 ) -> io::Result<(Tree, Vec<SuggestedRename>)> {
     let mut theirs = Tree::new();
     for row in rows.by_ref().take_while(|row| !row.is_empty()) {
         let (header, name) = split(row, b'\t')?;
+        // Neutral unmerged stages include text conflicts hidden by -X theirs.
+        conflicts.insert(conflict_root(&relative(name)?, parents));
         if let Some(header) = header.strip_suffix(b" 3") {
             let (mode, object) = split(header, b' ')?;
             theirs.insert(
@@ -251,7 +257,8 @@ mod tests {
         git.get(["mv", "old/original", "old/renamed"]).unwrap();
         let published = fixture_commit(&git, "rename the file upstream");
         let scratch = Scratch::new(&git, &root.join(".git")).unwrap();
-        let merged = with_published(&scratch, &local, Some(&published), "dev").unwrap();
+        let (merged, paths) = with_published(&scratch, &local, Some(&published), "dev").unwrap();
+        assert!(paths.contains(&PathBuf::from("old/renamed")));
         let tree = git.tree(&merged).unwrap();
         let published = git.tree(&published).unwrap();
         assert_eq!(
@@ -312,7 +319,11 @@ mod tests {
         let published = fixture_commit(&git, "published");
 
         let scratch = Scratch::new(&git, &root.join(".git")).unwrap();
-        let merged = with_published(&scratch, &local, Some(&published), "dev").unwrap();
+        let (merged, paths) = with_published(&scratch, &local, Some(&published), "dev").unwrap();
+        assert_eq!(
+            paths,
+            ["binary", "deleted", "prefix", "type"].map(PathBuf::from)
+        );
         let mut expected = git.tree(&published).unwrap();
         // The local executable bit is an independent edit for this path.
         expected.get_mut(Path::new("mode-only")).unwrap().mode = "100755".into();

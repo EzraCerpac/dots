@@ -612,6 +612,9 @@ Every issue comes with a diagnostic and a recovery action.
 - If recording fails, sync still prints this run's receipt, warns that it could not be saved for replay, and exits 0; the run's outcome stays the same, and `sync --last` may show an earlier sync or none.
 - A clean receipt is a one-line summary of local work, incoming changes and the push.
 - When the run has issues, the receipt prints them, with their next actions, ahead of the summary.
+- After a confirmed push, the live and replayed receipts list automatically resolved conflicts by published winner (`dev`, then `main`), with the affected paths and each merge's original first-parent revision.
+  These entries are informational. A captured copy that needs reconciliation gets a single actionable issue instead.
+  Discarded attempts and unconfirmed pushes contribute no resolution entries.
 - Groups that are not empty may follow the summary.
 - For shared files, local saves, checkout updates and work finished after an interruption, the live receipt lists up to five paths per group.
 - When stdin and stdout are both terminals, a standalone sync may show a complete small text diff covering up to two paths and twelve displayed lines.
@@ -620,6 +623,7 @@ Every issue comes with a diagnostic and a recovery action.
 - A missing gitleaks produces a receipt such as `dots sync: kept 2 files on disk · pulled dev +1, main +0 · not pushed`, headed by the issue `NOT SHARED: gitleaks not found; local edits kept on disk, nothing pushed` and the action to install it.
 
 `dots sync --last` does nothing but replay this checkout's latest receipt from the recorded Git revisions, with neither the network nor mise.
+It compares each recorded conflict revision with its merge result under the same screening as other patches.
 It spends at most three seconds screening patches and keeps at most 1 MiB for the pager.
 It shows a patch only when gitleaks returns a clean JSON report for both versions of the file and for the text displayed; otherwise it lists the file without its patch.
 Binary, encrypted and unverified changes appear as file entries.

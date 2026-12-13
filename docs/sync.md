@@ -182,7 +182,17 @@ Sync never force-pushes, skips validation or writes conflict markers into live f
 Every finished shared sync, including the one inside `dots up`, prints a receipt and records it privately for replay.
 Its single summary line counts local work, incoming changes and the push.
 Issues, each with its next action, are printed above that line.
-Below it come any recovery copies, then each path group that has entries; live output shows at most five paths per group.
+Below it come any recovery copies and automatically resolved conflicts.
+For each confirmed merge with conflicts, the receipt names the published side that won, the revision just before that merge and the affected paths.
+If both sides won successive conflicts, the first revision holds your local work and the second holds the result of merging `dev`.
+A captured copy that still needs attention gets its own recovery instruction above the summary.
+
+Run `dots sync --last` in a terminal to compare each original with its merge result when screening permits.
+To inspect an earlier version yourself, run `git -C "$(dots root)" show 'REVISION:PATH'` with the revision and path from the receipt.
+If the original was a deletion, that path will be absent.
+Copy the changes you want into the current file and run `dots sync` again.
+
+Live output shows up to five paths in each of the following groups.
 
 - **Shared on dev**: files that differ between the previously published `dev` and the commit the remote confirmed.
 - **Saved locally**: files this run committed on this machine's `dev`; when this run's own push is confirmed, they all stay listed here and can also appear under **Shared on dev**.

@@ -770,12 +770,27 @@ impl Copies {
                 continue;
             }
             if merged != approved && known.revision.as_deref() == Some(approved) {
-                path_issue(
-                    receipt,
-                    "Conflict with captured copy source",
-                    &known.source,
-                    "Recover your version from the local merge parent, reconcile both versions, then rerun dots sync.",
-                );
+                // Keep one actionable issue for the protected copy, even if
+                // the same path conflicted in both merges.
+                let mut winner = "";
+                for (side, group) in [
+                    (" (published dev won)", &mut receipt.dev_conflicts),
+                    (" (published main won)", &mut receipt.main_conflicts),
+                ] {
+                    if let Some(changes) = group
+                        && changes.paths.contains(&known.source)
+                    {
+                        winner = side;
+                        changes.paths.retain(|p| p != &known.source);
+                        if changes.paths.is_empty() {
+                            *group = None;
+                        }
+                    }
+                }
+                receipt.issues.push(crate::receipt::Issue {
+                    diagnostic: format!("Conflict with captured copy source: {:?}{winner}", known.source),
+                    next_action: format!("Recover your version from {approved}, reconcile both versions, then rerun dots sync."),
+                });
             }
             self.state.captured.insert(path, capture);
         }

@@ -1,4 +1,8 @@
-# dots 0.5 contract
+# dots 0.6 contract
+
+Version 0.6 adds `dots up --dry-run` and `dots sync --strict`.
+Sync receipts explain automatic conflict resolutions.
+`dots status` summarizes the machine and local sync readiness by default, with the full inventory available through `dots --verbose status`.
 
 Amended 2026-11-18 to cover shell completion, what removal can target, the output of individual commands, cancellation, creating the shared agent skill directory, the 0.5 guarantee that children find the running `dots` on `PATH`, adopting and removing files, the syntax of software versions, program versions in status, enrolling and restoring history, and retired declarations.
 Amended 2026-11-18 for the redesigned terminal output: `dots up` now writes to ordinary scrollback, hooks and recipes run in the foreground, `dots reports` prints a list, and bare `dots` prints help.
@@ -13,8 +17,7 @@ Amended 2026-11-19 to remove `dots plan` and `dots apply`, and to have local-onl
 Amended 2026-11-19 to cover adoption through the installer's `--from` and its machine ID, sync selecting `dev` in a clean checkout still on `main`, the credential files that `dots add` refuses, and the scope of the remote destination check.
 Amended 2026-11-20 to start the `dev` that sync selects at the validated `origin/dev`.
 
-This contract defines `dots` 0.5 as the outside world sees it: its commands, files, settings, environment, output and exit codes.
-Each statement is about 0.5.
+This contract describes the commands, files, settings, environment, output and exit codes of `dots` 0.6.
 Labels mark where an earlier release behaves differently:
 **New in 0.5** marks behaviour that 0.3.5 lacks.
 **Changed from 0.3.5** marks behaviour that differs from 0.3.5, and explains the difference.

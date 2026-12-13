@@ -5,6 +5,62 @@ use crate::run::Outcome;
 
 use super::git::{Git, oid};
 
+fn on_branch<E>(
+    git: &mut impl FnMut(&[&str]) -> Result<Output, E>,
+    expected: &[u8],
+) -> Result<bool, E> {
+    let branch = git(&["symbolic-ref", "--quiet", "HEAD"])?;
+    Ok(branch.status.success() && branch.stdout == expected)
+}
+
+pub(super) fn reference<E>(
+    git: &mut impl FnMut(&[&str]) -> Result<Output, E>,
+    name: &str,
+    failure: &impl Fn(&'static str) -> E,
+) -> Result<Option<String>, E> {
+    let output = git(&["rev-parse", "--verify", "--quiet", name])?;
+    match output.status.code() {
+        Some(0) => oid(output.stdout.trim_ascii())
+            .map(Some)
+            .map_err(|_| failure("could not verify a source revision")),
+        Some(1) => Ok(None),
+        _ => Err(failure("could not inspect source refs")),
+    }
+}
+
+pub(super) struct DevPlan {
+    head: String,
+    local: Option<String>,
+    remote: Option<String>,
+}
+
+pub(super) fn dev_plan<E>(
+    git: &mut impl FnMut(&[&str]) -> Result<Output, E>,
+    failure: &impl Fn(&'static str) -> E,
+) -> Result<Option<DevPlan>, E> {
+    if !on_branch(git, b"refs/heads/main\n")? {
+        return Ok(None);
+    }
+    let Some(head) = reference(git, "HEAD", failure)? else {
+        return Ok(None);
+    };
+    if reference(git, "refs/remotes/origin/main", failure)?.as_ref() != Some(&head) {
+        return Ok(None);
+    }
+    let local = reference(git, "refs/heads/dev", failure)?;
+    let remote = reference(git, "refs/remotes/origin/dev", failure)?;
+    if let Some(local) = &local
+        && local != remote.as_ref().unwrap_or(&head)
+    {
+        return Ok(None);
+    }
+    Ok(Some(DevPlan {
+        head,
+        local,
+        remote,
+    }))
+}
+
 pub(crate) fn select_dev<G, E>(
     mut git: G,
     validate: impl FnOnce(&str, &str) -> Result<(), E>,
@@ -13,37 +69,18 @@ pub(crate) fn select_dev<G, E>(
 where
     G: FnMut(&[&str]) -> Result<Output, E>,
 {
-    let on_branch = |git: &mut G, expected: &[u8]| {
-        let branch = git(&["symbolic-ref", "--quiet", "HEAD"])?;
-        Ok(branch.status.success() && branch.stdout == expected)
-    };
-    if !on_branch(&mut git, b"refs/heads/main\n")? {
-        return Ok(Outcome::Skipped);
-    }
-    let reference = |git: &mut G, name| {
-        let output = git(&["rev-parse", "--verify", "--quiet", name])?;
-        match output.status.code() {
-            Some(0) => oid(output.stdout.trim_ascii())
-                .map(Some)
-                .map_err(|_| failure("could not verify a source revision")),
-            Some(1) => Ok(None),
-            _ => Err(failure("could not inspect source refs")),
-        }
-    };
-    let Some(head) = reference(&mut git, "HEAD")? else {
+    let Some(DevPlan {
+        head,
+        local,
+        remote,
+    }) = dev_plan(&mut git, &failure)?
+    else {
         return Ok(Outcome::Skipped);
     };
-    if reference(&mut git, "refs/remotes/origin/main")?.as_ref() != Some(&head) {
-        return Ok(Outcome::Skipped);
-    }
-    let local = reference(&mut git, "refs/heads/dev")?;
-    let remote = reference(&mut git, "refs/remotes/origin/dev")?;
     let candidate = local.as_deref().or(remote.as_deref()).unwrap_or(&head);
     let start = format!("{candidate}^{{commit}}");
     let dev = match (&local, &remote) {
-        (Some(local), Some(remote)) if local == remote => &["dev"][..],
-        (Some(local), None) if local == &head => &["dev"],
-        (Some(_), _) => return Ok(Outcome::Skipped),
+        (Some(_), _) => &["dev"][..],
         (None, Some(_)) => &["--no-track", "-c", "dev", &start],
         (None, None) => &["-c", "dev", &start],
     };
@@ -63,10 +100,10 @@ where
     let recheck = |git: &mut G| {
         if !clean(git)?
             || !on_branch(git, b"refs/heads/main\n")?
-            || reference(git, "HEAD")?.as_ref() != Some(&head)
-            || reference(git, "refs/remotes/origin/main")?.as_ref() != Some(&head)
-            || reference(git, "refs/heads/dev")? != local
-            || reference(git, "refs/remotes/origin/dev")? != remote
+            || reference(git, "HEAD", &failure)?.as_ref() != Some(&head)
+            || reference(git, "refs/remotes/origin/main", &failure)?.as_ref() != Some(&head)
+            || reference(git, "refs/heads/dev", &failure)? != local
+            || reference(git, "refs/remotes/origin/dev", &failure)? != remote
         {
             return Err(failure("Source checkout changed before switching to dev"));
         }
@@ -95,7 +132,7 @@ where
         return Err(failure("could not switch the clean source checkout to dev"));
     }
     if !on_branch(&mut git, b"refs/heads/dev\n")?
-        || reference(&mut git, "HEAD")?.as_deref() != Some(candidate)
+        || reference(&mut git, "HEAD", &failure)?.as_deref() != Some(candidate)
     {
         return Err(failure("dev does not match the verified source revision"));
     }

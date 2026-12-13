@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 
 use serde::Deserialize;
 
@@ -9,7 +8,7 @@ use crate::config_commands;
 use crate::process::{Cwd, Mise, is_executable, mise_binary};
 use crate::report::Command;
 use crate::run::{Issue, Outcome, Run, Sink};
-use crate::{Args, Ctx, Env, Fail, skill};
+use crate::{Ctx, Env, Fail, skill};
 
 use super::{packages, read_json, stage, startup_error};
 
@@ -87,11 +86,21 @@ const PROGRAMS: &[Program] = &[
     },
 ];
 
-pub fn status(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
+pub fn status(mut ctx: Ctx) -> Result<u8, Fail> {
+    for (name, value) in [
+        ("MISE_OFFLINE", "1"),
+        ("MISE_SELF_UPDATE_AUTO", "0"),
+        ("HOMEBREW_NO_AUTO_UPDATE", "1"),
+        ("GIT_ALLOW_PROTOCOL", ""),
+    ] {
+        ctx.env.vars.insert(name.into(), value.into());
+    }
+    let ctx = &ctx;
     let run = Run::begin(ctx, Sink::Report(Command::Status));
-    let mise_version_readable = show_programs(ctx, &run);
+    let (programs, mise_version_readable) = probe_programs(ctx, &run);
 
     if !ctx.root.path().join("config.toml").is_file() {
+        programs.show(true);
         let diagnostic = format!(
             "no configuration at {} (config.toml missing)",
             ctx.root.path().display()
@@ -102,42 +111,54 @@ pub fn status(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
             "Create a configuration with dots init or set DOTS_ROOT, then rerun dots status.",
         ));
     }
-    match config_commands::version(&ctx.env) {
-        Ok(version) => println!("{}", one_line(&version)),
+    let version = match config_commands::version(&ctx.env) {
+        Ok(version) => version,
         Err(error) => {
+            programs.show(true);
             return Ok(startup_error(
                 run,
                 error,
                 "Check the dots installation, then rerun dots status.",
             ));
         }
-    }
-    println!("Agent skill links");
+    };
+    let mut links_group = Group::new("Agent skill links");
     match skill::status(ctx) {
-        skill::Status::Disabled => println!("  disabled"),
+        skill::Status::Disabled => links_group.empty = "disabled",
         skill::Status::Links(links) if links.is_empty() => {
-            println!("  no eligible agent directories")
+            links_group.empty = "no eligible agent directories"
         }
         skill::Status::Links(links) => {
             for (link, status) in links {
                 let link = link.display().to_string();
                 match status {
                     skill::LinkStatus::Owned(target) => {
-                        row(&link, "linked", &target.display().to_string(), None)
+                        links_group.add(&link, "linked", &target.display().to_string(), None)
                     }
                     skill::LinkStatus::UserProvided => {
-                        row(&link, "user-provided", "existing entry", None)
+                        links_group.add(&link, "user-provided", "existing entry", None)
                     }
-                    skill::LinkStatus::Missing => row(&link, "missing", "no link", None),
+                    skill::LinkStatus::Missing => links_group.add(
+                        &link,
+                        "missing",
+                        "no link",
+                        Some("Check the agent skill directory and its permissions."),
+                    ),
                 }
             }
         }
     }
 
+    let inventory = || {
+        programs.show(true);
+        println!("{}", one_line(&version));
+        links_group.show(true);
+    };
     if !mise_version_readable {
         let error = mise_binary(&ctx.env)
             .err()
             .unwrap_or_else(|| Fail::usage("could not run mise --version"));
+        inventory();
         return Ok(startup_error(
             run,
             error,
@@ -153,6 +174,7 @@ pub fn status(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
     }) {
         Ok(selection) => selection,
         Err(error) => {
+            inventory();
             return Ok(startup_error(
                 run,
                 error,
@@ -163,6 +185,7 @@ pub fn status(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
     let mise = match Mise::new(ctx) {
         Ok(mise) => mise,
         Err(error) => {
+            inventory();
             return Ok(startup_error(
                 run,
                 error,
@@ -177,9 +200,15 @@ pub fn status(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
     let machine = selected.machine_id.as_deref().unwrap_or("not set");
     let host = probe_line(ctx, &run, Cwd::Caller, Path::new("hostname"), &[])
         .unwrap_or_else(|| machine.to_owned());
+    if ctx.flags.verbose {
+        inventory();
+    }
     println!("Host: {}  Profile: {}", one_line(&host), one_line(profile));
     println!("Machine ID: {}", one_line(machine));
-    show_source(ctx, &run, vars.source_repo.as_ref());
+    show_source(ctx, &run, vars.source_repo);
+    if !ctx.flags.verbose {
+        links_group.show(false);
+    }
 
     let packages = stage(&run, "Packages", "dots status", |_| {
         show_packages(&run, &mise)?;
@@ -194,7 +223,7 @@ pub fn status(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
         Ok(0)
     });
     let recipes = stage(&run, "Installer exceptions", "dots status", |_| {
-        show_exceptions(ctx, selected.profile.as_deref().unwrap_or_default())?;
+        show_exceptions(&run, selected.profile.as_deref().unwrap_or_default())?;
         Ok(0)
     });
     let result = if run.cancelled() {
@@ -206,11 +235,14 @@ pub fn status(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
                 .any(|status| *status != 0),
         )
     };
+    if !ctx.flags.verbose && result != 130 {
+        println!("Full inventory: dots --verbose status");
+    }
     Ok(run.end(result))
 }
 
-fn show_programs(ctx: &Ctx, run: &Run<'_>) -> bool {
-    println!("Programs");
+fn probe_programs(ctx: &Ctx, run: &Run<'_>) -> (Group, bool) {
+    let mut group = Group::new("Programs");
     let stage = run.start("Programs");
     let mut mise_version_readable = false;
     for program in PROGRAMS {
@@ -236,7 +268,7 @@ fn show_programs(ctx: &Ctx, run: &Run<'_>) -> bool {
         } else {
             "missing".into()
         };
-        row(
+        group.add(
             program.name,
             &summary,
             &format!("needed by {}", program.used_by),
@@ -251,7 +283,7 @@ fn show_programs(ctx: &Ctx, run: &Run<'_>) -> bool {
             Outcome::Completed
         },
     );
-    mise_version_readable
+    (group, mise_version_readable)
 }
 
 fn find_program(env: &Env, program: &str) -> Option<PathBuf> {
@@ -269,18 +301,6 @@ fn find_program(env: &Env, program: &str) -> Option<PathBuf> {
         .find(|path| is_executable(path))
 }
 
-fn probe_output(
-    ctx: &Ctx,
-    run: &Run<'_>,
-    cwd: Cwd<'_>,
-    program: &Path,
-    args: &[&str],
-) -> Option<Output> {
-    let mut command = ctx.command_with_profile(program, cwd, "".as_ref()).ok()?;
-    command.args(args).env("HOMEBREW_NO_AUTO_UPDATE", "1");
-    run.probe(command).ok()
-}
-
 fn probe_line(
     ctx: &Ctx,
     run: &Run<'_>,
@@ -288,7 +308,9 @@ fn probe_line(
     program: &Path,
     args: &[&str],
 ) -> Option<String> {
-    let output = probe_output(ctx, run, cwd, program, args)?;
+    let mut command = ctx.command_with_profile(program, cwd, "".as_ref()).ok()?;
+    command.args(args);
+    let output = run.probe(command).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -300,99 +322,69 @@ fn probe_line(
     })
 }
 
-fn show_source(ctx: &Ctx, run: &Run<'_>, expected: Option<&RepoSetting>) {
+fn show_source(ctx: &Ctx, run: &Run<'_>, expected: Option<RepoSetting>) {
     if run.cancelled() {
         return;
     }
-    println!("Source");
+    if ctx.flags.verbose {
+        println!("Source");
+    }
     let stage = run.start("Source");
-    let git = find_program(&ctx.env, "git");
-    let git_query = |args: &[&str]| {
-        git.as_deref()
-            .and_then(|git| probe_line(ctx, run, Cwd::Root, git, args))
-    };
-    let origin = match git.as_deref() {
-        None => Err(("Git is missing", "Install Git, then rerun dots status.")),
-        Some(git) if ctx.root.path().join(".git").exists() => {
-            let args = [
-                "config",
-                "--local",
-                "--includes",
-                "--get",
-                "remote.origin.url",
-            ];
-            match probe_output(ctx, run, Cwd::Root, git, &args) {
-                Some(out) if out.status.success() => Ok(Some(
-                    String::from_utf8_lossy(&out.stdout)
-                        .trim_end_matches('\n')
-                        .to_owned(),
-                )),
-                Some(out)
-                    if out.status.code() == Some(1)
-                        && out.stdout.is_empty()
-                        && out.stderr.is_empty() =>
-                {
-                    Ok(None)
-                }
-                _ => Err((
-                    "could not read the source repository configuration",
-                    "Check the configuration checkout's Git config, then rerun dots status.",
-                )),
-            }
-        }
-        Some(_) => Ok(None),
-    };
-    let diagnostic = match (expected, &origin) {
-        (_, Err(issue)) => Some(*issue),
-        (Some(_), Ok(None)) => Some((
-            "the configured source remote is missing",
-            "Check dots_source_repo and git remote, then rerun dots status.",
-        )),
-        (Some(expected), Ok(Some(origin))) if !expected.matches(origin) => Some((
-            "origin differs from dots_source_repo",
-            "Set origin to the configured repository, then rerun dots status.",
-        )),
-        _ => None,
-    };
-    if let Some((diagnostic, next)) = diagnostic {
-        row("repository", "attention", diagnostic, Some(next));
-        run.issue(stage, Issue::new(diagnostic, next));
+    let mut source = crate::sync::status::inspect(run, expected);
+    if find_program(&ctx.env, "git").is_none() {
+        source.issue = Some(Issue::new(
+            "Git is missing",
+            "Install Git, then rerun dots status.",
+        ));
+    }
+    let mut details = Vec::new();
+    if let Some(origin) = &source.origin {
+        details.push(format!("shared through {}", display_origin(origin)));
+    } else if source.issue.is_none() {
+        details.push("local-only".into());
+    }
+    if !source.branch.is_empty() {
+        details.push(source.branch.clone());
+    }
+    let dirty = !source.edits.is_empty();
+    if source.uncertain {
+        details.push("possible edits (Git filters skipped)".into());
+    } else if dirty {
+        details.push("uncommitted edits".into());
+    }
+    if let Some(count) = source.ahead {
+        let unit = if count == 1 { "commit" } else { "commits" };
+        details.push(format!("{count} unpushed {unit} vs cached origin/dev"));
+    }
+    if let Some(issue) = source.issue {
+        details.push(issue.diagnostic.clone());
+        row(
+            "repository",
+            "attention",
+            &details.join("; "),
+            Some(&issue.next),
+        );
+        run.issue(stage, issue);
         run.finish(stage, Outcome::Deferred);
         return;
     }
-    let Ok(Some(origin)) = origin else {
-        row("repository", "ok", "local-only", None);
-        run.finish(stage, Outcome::Completed);
-        return;
-    };
-    let remote = display_origin(&origin);
-    let branch = git_query(&["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .unwrap_or_else(|| "detached HEAD".into());
-    let remote_dev = git_query(&[
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        "refs/remotes/origin/dev",
-    ]);
-    let unpushed = if remote_dev.is_some() {
-        git_query(&["rev-list", "--count", "refs/remotes/origin/dev..HEAD"])
+    let action = if source.uncertain || source.origin.is_none() {
+        dirty.then_some("Review edits with git status in the configuration directory.")
+    } else if source.branch == "main" {
+        Some("Run dots sync to switch to dev.")
+    } else if dirty || source.ahead != Some(0) {
+        if source.ahead.is_none() {
+            details.push("no cached origin/dev; unpushed count unknown".into());
+        }
+        Some("Run dots sync.")
     } else {
-        git_query(&["rev-list", "--count", "HEAD"])
-    }
-    .and_then(|count| count.parse::<u64>().ok());
-    let summary = format!(
-        "shared through {remote}; {branch}{}",
-        unpushed.map_or_else(String::new, |count| format!(
-            "; {count} commits not on origin/dev as of the last fetch"
-        ))
-    );
+        None
+    };
     row(
         "repository",
-        "ok",
-        &summary,
-        unpushed
-            .is_some_and(|count| count > 0)
-            .then_some("Run dots sync."),
+        if action.is_some() { "attention" } else { "ok" },
+        &details.join("; "),
+        action,
     );
     run.finish(stage, Outcome::Completed);
 }
@@ -411,12 +403,9 @@ fn display_origin(origin: &str) -> String {
 }
 
 fn show_packages(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
-    println!("Packages");
+    let mut group = Group::new("Packages");
     let scope = packages::Scope::read(run, mise)?;
     let state = scope.status(run, mise, false)?;
-    if state.is_empty() {
-        println!("  none declared");
-    }
     for (manager, records) in state {
         let mut items = BTreeMap::new();
         for package in &records.packages {
@@ -430,7 +419,7 @@ fn show_packages(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
                 .or(package.reason.as_deref())
                 .or(records.reason.as_deref())
                 .unwrap_or(&package.state);
-            row(
+            group.add(
                 &label,
                 state,
                 summary,
@@ -438,6 +427,7 @@ fn show_packages(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             );
         }
     }
+    group.show(run.ctx().flags.verbose);
     Ok(())
 }
 
@@ -455,7 +445,7 @@ fn active() -> bool {
 }
 
 fn show_tools(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
-    println!("Tools");
+    let mut group = Group::new("Tools");
     let command = mise.command_active(["ls", "--current", "--json"])?;
     let tools: BTreeMap<String, Vec<Tool>> = read_json(run, command, "inspect declared tools")?;
     let mut active = BTreeMap::new();
@@ -472,22 +462,20 @@ fn show_tools(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             active.insert(format!("{name}@{version}"), tool);
         }
     }
-    if active.is_empty() {
-        println!("  none declared");
-    }
     for (name, tool) in active {
         let state = match tool.installed {
             Some(true) => "ok",
             Some(false) => "missing",
             None => "unknown",
         };
-        row(
+        group.add(
             &name,
             state,
             tool.version.as_deref().unwrap_or("version unavailable"),
             action_for(state, "Install the selected tools with dots up."),
         );
     }
+    group.show(run.ctx().flags.verbose);
     Ok(())
 }
 
@@ -526,7 +514,7 @@ struct HistorySync {
 }
 
 fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
-    println!("Dotfiles");
+    let mut group = Group::new("Dotfiles");
     let command = mise.command_active(["bootstrap", "dotfiles", "status", "--json"])?;
     let data: Files = read_json(run, command, "inspect dotfiles and history")?;
     let mut files = BTreeMap::new();
@@ -542,12 +530,9 @@ fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
                 .or_insert_with(|| file.state.unwrap_or_else(|| "unknown".into()));
         }
     }
-    if files.is_empty() {
-        println!("  none declared");
-    }
     for (name, summary) in files {
         let state = item_state(&summary);
-        row(
+        group.add(
             &name,
             state,
             &summary,
@@ -555,9 +540,11 @@ fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
         );
     }
 
-    println!("History");
+    group.show(run.ctx().flags.verbose);
+    let mut group = Group::new("History");
     let Some(history) = data.history else {
-        println!("  unavailable");
+        group.empty = "unavailable";
+        group.show(run.ctx().flags.verbose);
         return Ok(());
     };
     let (state, summary) = if history.unavailable.is_some() {
@@ -569,7 +556,7 @@ fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             None => ("unknown", "unavailable"),
         }
     };
-    row(
+    group.add(
         "settings history",
         state,
         summary,
@@ -582,7 +569,7 @@ fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             "not-declared" => "skipped",
             _ => "unknown",
         };
-        row(
+        group.add(
             "watcher",
             state,
             &watcher,
@@ -604,7 +591,7 @@ fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             sync.conflicts.len(),
             sync.pending_applications.len()
         );
-        row(
+        group.add(
             "synchronization",
             state,
             &counts,
@@ -614,23 +601,21 @@ fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             ),
         );
     }
+    group.show(run.ctx().flags.verbose);
     Ok(())
 }
 
-fn show_exceptions(ctx: &Ctx, profile: &str) -> Result<(), Fail> {
-    println!("Installer exceptions");
-    let manifest = Exceptions::read(&ctx.root)?;
+fn show_exceptions(run: &Run<'_>, profile: &str) -> Result<(), Fail> {
+    let mut group = Group::new("Installer exceptions");
+    let manifest = Exceptions::read(&run.ctx().root)?;
     let mut rows = BTreeMap::new();
     for recipe in manifest.selected(profile)? {
         rows.entry(recipe.name.as_str())
             .and_modify(|install_only| *install_only |= recipe.install_only)
             .or_insert(recipe.install_only);
     }
-    if rows.is_empty() {
-        println!("  none declared");
-    }
     for (name, install_only) in rows {
-        row(
+        group.add(
             name,
             "ok",
             if install_only {
@@ -641,6 +626,7 @@ fn show_exceptions(ctx: &Ctx, profile: &str) -> Result<(), Fail> {
             None,
         );
     }
+    group.show(run.ctx().flags.verbose);
     Ok(())
 }
 
@@ -660,19 +646,76 @@ fn item_state(value: &str) -> &'static str {
 }
 
 fn action_for<'a>(state: &str, action: &'a str) -> Option<&'a str> {
-    matches!(state, "missing" | "drift" | "attention" | "failed").then_some(action)
+    match state {
+        "missing" | "drift" | "attention" | "failed" => Some(action),
+        "unknown" => Some("Check the details with dots --verbose status."),
+        _ => None,
+    }
+}
+
+struct Group {
+    title: &'static str,
+    empty: &'static str,
+    rows: Vec<(bool, String)>,
+    counts: BTreeMap<String, usize>,
+}
+
+impl Group {
+    fn new(title: &'static str) -> Self {
+        Self {
+            title,
+            empty: "none declared",
+            rows: Vec::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, name: &str, state: &str, summary: &str, action: Option<&str>) {
+        *self.counts.entry(state.to_owned()).or_default() += 1;
+        self.rows
+            .push((action.is_some(), format_row(name, state, summary, action)));
+    }
+
+    fn show(&self, verbose: bool) {
+        if verbose {
+            println!("{}", self.title);
+            if self.rows.is_empty() {
+                println!("  {}", self.empty);
+            }
+            for (_, line) in &self.rows {
+                println!("{line}");
+            }
+        } else if self.rows.is_empty() {
+            println!("{}: {}", self.title, self.empty);
+        } else {
+            let counts = self
+                .counts
+                .iter()
+                .map(|(state, count)| format!("{count} {state}"))
+                .collect::<Vec<_>>();
+            println!("{}: {}", self.title, counts.join(", "));
+            for (_, line) in self.rows.iter().filter(|(attention, _)| *attention).take(3) {
+                println!("{line}");
+            }
+        }
+    }
 }
 
 fn row(name: &str, status: &str, summary: &str, action: Option<&str>) {
-    println!(
+    println!("{}", format_row(name, status, summary, action));
+}
+
+fn format_row(name: &str, status: &str, summary: &str, action: Option<&str>) -> String {
+    let mut line = format!(
         "  {} — {} — {}",
         one_line(name),
         one_line(status),
         one_line(summary)
     );
     if let Some(action) = action {
-        println!("    {}", one_line(action));
+        line.push_str(&format!("\n    {}", one_line(action)));
     }
+    line
 }
 
 fn one_line(value: &str) -> String {

@@ -134,7 +134,7 @@ fn new_status_keeps_an_unreadable_optional_version_informational() {
     )
     .unwrap();
     let mut dots = with_mise(&world);
-    let status = output(dots.env("PATH", search).arg("status"), 0);
+    let status = output(dots.env("PATH", search).args(["--verbose", "status"]), 0);
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(
         stdout
@@ -356,9 +356,10 @@ case "$*" in
   'cli-selector') printf '%s\n' "$MISE_ENV"; exit 0 ;;
 esac
 [ "$MISE_ENV" = laptop,host-fixture,extra ] || exit 91
+[ "$MISE_OFFLINE" = 1 ] || exit 93
 case "$*" in
   'bootstrap packages status --json') printf '{}\n' ;;
-  'ls --current --json') printf '%s\n' '{"fixture-tool":[{"active":false,"installed":false,"requested_version":"2.0"}]}' ;;
+  'ls --current --json') printf '%s\n' '{"healthy":[{"version":"1","installed":true}],"fixture-tool":[{"active":false,"installed":false,"requested_version":"2.0"}]}' ;;
   'bootstrap dotfiles status --json') printf '{}\n' ;;
   *) exit 92 ;;
 esac
@@ -369,11 +370,27 @@ esac
         command.env("DOTS_MISE_BIN", &mise);
         command
     };
-    let status = output(dots().arg("status"), 0);
+    let status = output(dots().env("MISE_OFFLINE", "0").arg("status"), 0);
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(
         stdout.contains("fixture-tool@2.0") && stdout.contains("Install the selected tools"),
         "{stdout}"
+    );
+    assert!(
+        stdout.contains("Host: ") && stdout.contains("Profile: laptop"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Tools: 1 missing, 1 ok"), "{stdout}");
+    assert!(
+        !stdout.contains("healthy@1") && !stdout.contains("Programs"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("dots --verbose status"), "{stdout}");
+    let verbose = output(dots().args(["--verbose", "status"]), 0);
+    let verbose = String::from_utf8_lossy(&verbose.stdout);
+    assert!(
+        verbose.contains("healthy@1") && verbose.contains("Programs"),
+        "{verbose}"
     );
     assert_eq!(
         output(dots().args(["mise", "cli-selector"]), 0).stdout,
@@ -461,5 +478,247 @@ fn new_status_records_loss_of_its_executable_during_program_probes() {
             .as_str()
             .unwrap()
             .contains("dots status")
+    );
+}
+
+fn checkout(branch: &str) -> World {
+    let world = World::new();
+    minimal(&world, "");
+    output(world.git().args(["init", "-b", branch]), 0);
+    output(world.git().args(["add", "."]), 0);
+    output(world.git().args(["commit", "-m", "fixture"]), 0);
+    output(
+        world.git().args([
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/owner/repo.git",
+        ]),
+        0,
+    );
+    output(
+        world.git().args([
+            "update-ref",
+            &format!("refs/remotes/origin/{branch}"),
+            "HEAD",
+        ]),
+        0,
+    );
+    world
+}
+
+fn summary(world: &World) -> String {
+    String::from_utf8(output(with_mise(world).arg("status"), 0).stdout).unwrap()
+}
+
+#[test]
+fn new_status_distinguishes_edits_from_unpushed_work_and_checks_sync_blockers() {
+    let world = checkout("dev");
+    output(
+        world.git().args(["commit", "--allow-empty", "-m", "local"]),
+        0,
+    );
+    fs::write(world.root().join("untracked"), "edit").unwrap();
+    let status = summary(&world);
+    for expected in [
+        "uncommitted edits",
+        "1 unpushed commit vs cached origin/dev",
+        "Run dots sync.",
+    ] {
+        assert!(status.contains(expected), "{status}");
+    }
+    let blocked = |reason: &str| {
+        let status = summary(&world);
+        assert!(
+            status.contains("repository — attention") && status.contains(reason),
+            "{status}"
+        );
+        assert!(!status.contains("Run dots sync."), "{status}");
+    };
+    fs::create_dir(world.root().join(".git/rebase-merge")).unwrap();
+    blocked("operation is in progress");
+    fs::remove_dir(world.root().join(".git/rebase-merge")).unwrap();
+    output(world.git().args(["switch", "-c", "topic"]), 0);
+    blocked("topic");
+    output(world.git().args(["switch", "dev"]), 0);
+    output(
+        world.git().args([
+            "config",
+            "remote.origin.pushurl",
+            "https://example.invalid/other.git",
+        ]),
+        0,
+    );
+    blocked("origin is missing, unsafe, or differs");
+    output(world.git().args(["remote", "remove", "origin"]), 0);
+    let local = summary(&world);
+    assert!(
+        local.contains("local-only")
+            && local.contains("uncommitted edits")
+            && !local.contains("Run dots sync"),
+        "{local}"
+    );
+}
+
+#[test]
+fn new_status_skips_git_filters_and_excludes_machine_local_edits_on_dev() {
+    let world = checkout("dev");
+    let root = world.root();
+    fs::write(root.join("config.local.toml"), "# local\n").unwrap();
+    let local = summary(&world);
+    assert!(!local.contains("Run dots sync."), "{local}");
+
+    fs::write(
+        root.join(".git/info/attributes"),
+        "config.toml filter=trap\n",
+    )
+    .unwrap();
+    output(
+        world.git().args([
+            "config",
+            "filter.trap.clean",
+            "touch \"$HOME/filter-ran\"; cat",
+        ]),
+        0,
+    );
+    fs::write(
+        root.join("config.toml"),
+        "[vars]\ndots_profiles='laptop server'\n# edit\n",
+    )
+    .unwrap();
+    let status = summary(&world);
+    assert!(!world.home().join("filter-ran").exists());
+    assert!(status.contains("Git filters"), "{status}");
+    assert!(!status.contains("uncommitted edits"), "{status}");
+}
+
+#[test]
+fn new_status_does_not_assume_unfiltered_differences_block_main() {
+    let world = checkout("main");
+    let root = world.root();
+    fs::write(root.join(".git/info/attributes"), "file filter=lower\n").unwrap();
+    output(
+        world.git().args([
+            "config",
+            "filter.lower.clean",
+            "touch \"$HOME/filter-ran\"; tr A-Z a-z",
+        ]),
+        0,
+    );
+    fs::write(root.join("file"), "lower\n").unwrap();
+    output(world.git().args(["add", "file"]), 0);
+    output(world.git().args(["commit", "-m", "filtered"]), 0);
+    output(
+        world
+            .git()
+            .args(["update-ref", "refs/remotes/origin/main", "HEAD"]),
+        0,
+    );
+    fs::write(root.join("file"), "LOWER\n").unwrap();
+    fs::File::open(root.join("file"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let clean = output(
+        world
+            .git()
+            .args(["--no-optional-locks", "status", "--porcelain"]),
+        0,
+    );
+    assert!(clean.stdout.is_empty(), "{clean:?}");
+    fs::remove_file(world.home().join("filter-ran")).unwrap();
+    let status = summary(&world);
+    assert!(!world.home().join("filter-ran").exists());
+    assert!(
+        status.contains("Git filters")
+            && !status.contains("cannot switch main")
+            && !status.contains("uncommitted edits"),
+        "{status}"
+    );
+}
+
+#[test]
+fn new_status_does_not_assume_submodules_are_clean_before_switching() {
+    let world = checkout("main");
+    output(world.git().args(["init", "module"]), 0);
+    output(
+        world
+            .git()
+            .args(["-C", "module", "commit", "--allow-empty", "-m", "nested"]),
+        0,
+    );
+    output(world.git().args(["add", "module"]), 0);
+    output(world.git().args(["commit", "-m", "gitlink"]), 0);
+    output(
+        world
+            .git()
+            .args(["update-ref", "refs/remotes/origin/main", "HEAD"]),
+        0,
+    );
+    fs::write(world.root().join("module/untracked"), "edit").unwrap();
+    let sync = output(
+        world
+            .git()
+            .args(["status", "--porcelain", "--untracked-files=all"]),
+        0,
+    );
+    assert_eq!(sync.stdout, b" M module\n");
+    let status = summary(&world);
+    assert!(
+        status.contains("submodule") && !status.contains("Run dots sync to switch"),
+        "{status}"
+    );
+}
+
+#[test]
+fn new_status_checks_whether_another_worktree_holds_dev() {
+    let world = checkout("main");
+    output(
+        world
+            .git()
+            .args(["update-ref", "refs/remotes/origin/dev", "HEAD"]),
+        0,
+    );
+    output(
+        world
+            .git()
+            .args(["worktree", "add", "-b", "dev"])
+            .arg(world.home().join("other"))
+            .arg("HEAD"),
+        0,
+    );
+    let status = summary(&world);
+    assert!(
+        status.contains("another worktree") && !status.contains("Run dots sync to switch"),
+        "{status}"
+    );
+}
+
+#[test]
+fn new_status_only_suggests_dev_adoption_for_eligible_main_without_switching() {
+    let world = checkout("main");
+    let clean = summary(&world);
+    assert!(clean.contains("Run dots sync to switch to dev"), "{clean}");
+    assert_eq!(
+        output(world.git().args(["branch", "--show-current"]), 0).stdout,
+        b"main\n"
+    );
+    fs::write(world.root().join("config.local.toml"), "# local\n").unwrap();
+    let dirty = summary(&world);
+    assert!(
+        dirty.contains("uncommitted edits")
+            && dirty.contains("cannot switch main")
+            && !dirty.contains("Run dots sync"),
+        "{dirty}"
+    );
+    fs::remove_file(world.root().join("config.local.toml")).unwrap();
+    output(
+        world.git().args(["commit", "--allow-empty", "-m", "local"]),
+        0,
+    );
+    let ahead = summary(&world);
+    assert!(
+        ahead.contains("cannot switch main") && !ahead.contains("Run dots sync"),
+        "{ahead}"
     );
 }

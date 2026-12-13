@@ -1,7 +1,7 @@
 # Review guidelines
 
 For anyone reviewing a pull request here, human or automated.
-[The contract](docs/contract.md) is the reference for what `dots` 0.5 does; check behaviour claims against it.
+Check behaviour claims against [the contract](docs/contract.md) for `dots` 0.6.
 
 ## What this project promises
 

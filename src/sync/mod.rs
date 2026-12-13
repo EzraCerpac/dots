@@ -48,7 +48,7 @@ pub enum Loaded {
     Ready(Shared),
 }
 
-pub fn sync(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
+pub fn sync(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
     let execution = Run::begin(ctx, Sink::Report(Command::Sync));
     let stage = execution.start("Sync");
     let display = if ctx.flags.plain {
@@ -74,8 +74,9 @@ pub fn sync(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
         );
     }
     execution.finish(stage, receipt.stage_outcome);
-    let _ = execution.end(0);
-    Ok(0)
+    let strict = args.get_flag("strict");
+    let status = u8::from(strict && receipt.stage_outcome != Outcome::Completed);
+    Ok(execution.end_with_cancel_status(status, Some(if strict { 130 } else { 0 })))
 }
 
 fn shape(git: &Git<'_>) -> Result<CheckoutShape, Fail> {

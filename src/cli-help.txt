@@ -11,7 +11,7 @@ Inspect:
 
 Everyday:
   up [--mas]            Checkpoint settings, apply configuration, then update packages, tools, hooks and mise
-  sync                  Share configuration edits and apply others' changes
+  sync [--strict]       Share configuration edits and apply others' changes
   add REQUEST...        Install software or adopt a dotfile, and record it
   remove TARGET...      Uninstall software or restore an adopted dotfile
   test [ARGS...]        Run the configuration's tests/run

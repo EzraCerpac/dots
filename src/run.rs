@@ -301,11 +301,15 @@ impl<'a> Run<'a> {
     }
 
     pub fn end(self, status: u8) -> u8 {
+        self.end_with_cancel_status(status, None)
+    }
+
+    pub(crate) fn end_with_cancel_status(self, status: u8, cancel_status: Option<u8>) -> u8 {
         let command = match self.sink {
             Sink::Report(command) => Some(command),
             _ => None,
         };
-        let result = self.supervisor.complete(command, status, || {
+        let result = self.supervisor.complete(cancel_status, status, || {
             if command == Some(Command::Up) {
                 self.stages
                     .lock()

@@ -22,7 +22,8 @@ For anyone reviewing a pull request here, human or automated.
 - `dots remote` preserves the SSH target’s history settings. With history enabled, mise can store an unencrypted tracked file in plaintext locally.
   Before invoking native sync, `dots backup` checks the tracked payloads in outgoing checkpoints, including files whose declarations have changed, and respects mise’s `allow_plaintext_history` opt-in.
 - `dots` keeps plaintext bundle values out of files, arguments, environment variables and its output.
-- `dots sync` with valid arguments always exits 0 and prints a receipt.
+- With valid arguments, `dots sync` prints a receipt and exits 0 by default.
+  `dots sync --strict` exits 0 only for a completed, confirmed shared sync (including already current), 130 on cancellation and 1 otherwise.
   The receipt records verified sharing, local saves and checkout updates, and each issue carries a diagnostic and recovery action.
   Patch contents appear only on a terminal, after a clean gitleaks screen; piped, `--plain` and saved receipts carry metadata only.
   Sync never force-pushes, skips validation or writes conflict markers into live files.

@@ -148,6 +148,8 @@ Machine-local files stay out of the repository, and encrypted settings history l
   It prints each step and ends with anything that needs attention and what to run next.
   It applies your declared dotfiles too: through sync when there is a remote, directly in local-only mode.
   It never removes undeclared software, restarts services or updates project dependencies.
+  Run `dots up --dry-run` first to see local edits sync may share, declared software and dotfiles, and the scripts selected for this machine.
+  It stays offline and makes no changes. Incoming edits, exact upgrades and script effects remain unknown.
   To preview or apply on their own, run `dots mise bootstrap plan` or `dots mise bootstrap dotfiles apply TARGET`.
 - **`dots add`** installs software and records it, or adopts a file.
   It writes to this machine's profile unless you pass `--base` for every machine or `--profile P` for another profile.

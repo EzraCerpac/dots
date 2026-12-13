@@ -8,6 +8,7 @@ Inspect:
   reports [COMMAND]     List saved reports
   sync --last           Replay the latest sync receipt
   up --last             Print the last update report
+  up --dry-run [--mas]  Preview local edits, declarations and hooks without making changes
 
 Everyday:
   up [--mas]            Checkpoint settings, apply configuration, then update packages, tools, hooks and mise

@@ -304,7 +304,7 @@ An unknown command or option exits 2 with a single line that points to `dots hel
 | D | Anything the child it runs changes |
 
 A mark in parentheses holds only under the stated condition.
-Any invocation except `dots completions` and shell completion may also refresh the agent skill links ([Agent skill](#agent-skill)).
+Any invocation except `dots up --dry-run`, `dots completions` and shell completion may also refresh the agent skill links ([Agent skill](#agent-skill)).
 A command marked "report" saves a private report.
 A read-only command never installs a tool.
 
@@ -320,6 +320,7 @@ A read-only command never installs a tool.
 | `dots status` | R/O, report | Summarizes local state and next actions. Use `dots --verbose status` for the inventory |
 | `dots sync --last` | R/O | Replays the most recent sync receipt |
 | `dots up [--mas]`, `dots update` | M, C, (R: pushes `dev` when shared), (D: hooks and recipes), report | [`dots up`](#dots-up) |
+| `dots up --dry-run [--mas]`, `dots update --dry-run [--mas]` | R/O | Preview the update from local files |
 | `dots up --last` | R/O | **Changed from 0.4.0:** prints the most recent `dots up` report and exits with the status recorded in it |
 | `dots sync [--strict]` | C, M, (R: pushes `dev` when shared), report | [`dots sync`](#dots-sync) |
 | `dots test [ARGS...]` | D, report | Runs `tests/run` |
@@ -486,7 +487,15 @@ It runs `ROOT/tests/run ARGS...` within the configuration's mise environment.
 
 ### `dots up`
 
-`--mas` adds Mac App Store updates; `--last` prints the last saved `dots up` report and exits with the status recorded in it; giving both exits 2.
+`--dry-run` previews the current selection without running mise, package managers, recipes or hooks.
+It reads local Git state and lists public working tree edits that sync may share, subject to sync checks.
+It does not contact the remote, change Git state, checkpoint settings, apply dotfiles, refresh agent links or write a report.
+The preview shows package, tool and dotfile declarations in local configuration files before mise resolves overrides or templates, plus selected installer exceptions and update hooks.
+Incoming changes, installed versions, exact upgrades and script effects remain unknown.
+Exit 0 means the preview completed. An actual update may still fail.
+
+`--mas` includes Mac App Store updates on macOS, also in the preview.
+`--last` prints the last saved `dots up` report and exits with the status recorded in it. Combining it with `--mas` or `--dry-run` exits 2.
 An ordinary update appears as `updated  item  old → new` in live output, in `--plain` and in replay.
 `--last` replays the final report byte for byte, the successful-save footer `Details and logs · dots up --last` included.
 Replay leaves out live child and stage output.
@@ -1308,7 +1317,7 @@ A variable that is a flag takes exactly `0` or `1`.
 ## Agent skill
 
 The executable carries the agent skill inside it.
-On every invocation except `dots completions` and shell completion, `dots` keeps a copy of the skill in storage of its own, and links that copy for the agents in use:
+On every invocation except `dots up --dry-run`, `dots completions` and shell completion, `dots` keeps a copy of the skill in storage of its own, and links that copy for the agents in use:
 
 | Link | Made when |
 | --- | --- |

@@ -22,20 +22,20 @@ pub(super) fn read(native: &Native<'_, '_>) -> Result<BTreeSet<String>, Fail> {
         })
     };
     let envs = native.selection()?.active_environments();
-    let enabled = ["1", "y", "yes", "true", "on"];
-    let scoped = env("MISE_ENV_CONF_D")
-        .is_some_and(|value| enabled.iter().any(|flag| value.eq_ignore_ascii_case(flag)));
     let system = if let Some(file) = path_env("MISE_SYSTEM_CONFIG_FILE") {
         vec![file]
     } else {
         let dir = path_env("MISE_SYSTEM_CONFIG_DIR")
             .or_else(|| path_env("MISE_SYSTEM_DIR"))
             .unwrap_or_else(|| PathBuf::from("/etc/mise"));
-        files(&dir, &envs, scoped)?
+        files(&dir, &envs, &native.ctx.env)?
     };
     let mut nonempty = false;
     let mut last = BTreeSet::new();
-    for file in system.into_iter().chain(files(root, &envs, scoped)?) {
+    for file in system
+        .into_iter()
+        .chain(files(root, &envs, &native.ctx.env)?)
+    {
         if file.extension().is_none_or(|extension| extension != "toml")
             || !optional(fs::metadata(&file), &file)?.is_some_and(|meta| meta.is_file())
         {
@@ -81,7 +81,11 @@ pub(super) fn read(native: &Native<'_, '_>) -> Result<BTreeSet<String>, Fail> {
     Ok(last)
 }
 
-fn files(dir: &Path, envs: &str, scoped: bool) -> Result<Vec<PathBuf>, Fail> {
+pub(crate) fn files(dir: &Path, envs: &str, env: &crate::Env) -> Result<Vec<PathBuf>, Fail> {
+    let enabled = ["1", "y", "yes", "true", "on"];
+    let scoped = env
+        .get("MISE_ENV_CONF_D")
+        .is_some_and(|value| enabled.iter().any(|flag| value.eq_ignore_ascii_case(flag)));
     let conf = dir.join("conf.d");
     let (mut flat, mut folders) = (BTreeSet::new(), BTreeSet::new());
     for entry in optional(fs::read_dir(&conf), &conf)?.into_iter().flatten() {

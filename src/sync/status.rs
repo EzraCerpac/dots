@@ -12,9 +12,16 @@ pub(crate) struct Source {
 }
 
 pub(crate) fn inspect(run: &Run<'_>, expected: Option<RepoSetting>) -> Source {
+    inspect_git(&Git::supervised(run), expected)
+}
+
+pub(crate) fn preview(ctx: &Ctx, expected: Option<RepoSetting>) -> Source {
+    inspect_git(&Git::new(ctx, ctx.root.path()), expected)
+}
+
+fn inspect_git(git: &Git<'_>, expected: Option<RepoSetting>) -> Source {
     let mut source = Source::default();
-    let git = Git::supervised(run);
-    if let Err(Note(reason, action)) = read(&git, expected, &mut source) {
+    if let Err(Note(reason, action)) = read(git, expected, &mut source) {
         source.issue = Some(run::Issue::new(reason, action));
     }
     source

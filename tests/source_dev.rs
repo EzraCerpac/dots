@@ -2887,7 +2887,44 @@ sync_case!(
 );
 
 #[test]
+fn new_strict_sync_requires_confirmed_sharing_and_completed_apply() {
+    let f = Repo::new();
+    let strict = || f.dots(&f.a, &["--plain", "sync", "--strict"]);
+    has(&dots_zero(&mut strict()), "dev up to date");
+    f.write(&f.a, "local", "new edit\n");
+    has(&dots_zero(&mut strict()), "pushed dev");
+    assert_eq!(f.tip(&f.a), f.remote());
+    let reports = || dots_zero(&mut f.dots(&f.a, &["reports", "sync"]));
+    has(&reports(), "completed (exit 0)");
+
+    let (mise, attempted) = failing_apply_fixture(&f);
+    f.write(&f.a, "local", "another edit\n");
+    let output = finish(
+        strict()
+            .env("DOTS_MISE_BIN", mise)
+            .env("FIXTURE_APPLY_FAILURE", "fixture apply failure"),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    applied_failure(&f, stdout(&output), &attempted, "fixture apply failure");
+    assert_eq!(f.blob("dev", "local"), "another edit");
+    has(&reports(), "failed (exit 1)");
+
+    let before = f.remote();
+    f.hook(&f.a, "pre-push", "exit 1");
+    f.write(&f.a, "local", "waiting\n");
+    let output = finish(&mut strict());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    unconfirmed_push_issue(&f, stdout(&output), &before);
+    assert_eq!(f.remote(), before);
+}
+
+#[test]
 fn new_standalone_sync_cancellation_records_replayable_stopped_receipt() {
+    cancelled_sync(&["--plain", "sync"], 0);
+    cancelled_sync(&["--plain", "sync", "--strict"], 130);
+}
+
+fn cancelled_sync(args: &[&str], status: i32) {
     let f = Repo::new();
     let previous = f.tip(&f.a);
     let reviewed = f.reviewed("incoming", "from reviewed main\n");
@@ -2898,14 +2935,15 @@ fn new_standalone_sync_cancellation_records_replayable_stopped_receipt() {
         entered = sh(&entered),
     ));
     let run = RunningSync::start(
-        f.dots(&f.a, &["--plain", "sync"])
-            .env("FIXTURE_CLEANED", &cleaned),
+        f.dots(&f.a, args).env("FIXTURE_CLEANED", &cleaned),
         &f.scratch.join("cancelled"),
     );
     run.wait_until_started(&entered);
     run.signal(libc::SIGINT, false);
     let output = run.finish();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.status.code(), Some(status), "{output:?}");
+    let reports = dots_zero(&mut f.dots(&f.a, &["reports", "sync"]));
+    has(&reports, &format!("cancelled (exit {status})"));
     let receipt = stdout(&output);
     assert_eq!(
         receipt

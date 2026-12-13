@@ -167,9 +167,13 @@ fn new_valid_sync_reports_an_unusable_root_without_saving() {
             .output()
             .unwrap()
     };
-    for args in [&["sync"][..], &["--plain", "sync"]] {
+    for (args, code) in [
+        (&["sync"][..], 0),
+        (&["--plain", "sync"], 0),
+        (&["sync", "--strict"], 1),
+    ] {
         let output = launch(args);
-        assert_code(&output, 0);
+        assert_code(&output, code);
         let receipt = text(&output.stdout);
         assert!(receipt.contains("Could not start sync:"), "{receipt}");
         assert!(receipt.contains("regular-file/configuration"), "{receipt}");
@@ -190,7 +194,11 @@ fn new_valid_sync_reports_an_unusable_root_without_saving() {
             "dots sync: could not save the sync receipt for replay\n"
         );
     }
-    for args in [&["--plain", "sync", "unexpected"][..], &["status"]] {
+    for args in [
+        &["--plain", "sync", "unexpected"][..],
+        &["sync", "--last", "--strict"],
+        &["status"],
+    ] {
         let output = launch(args);
         assert_code(&output, 2);
         assert!(output.stdout.is_empty(), "{output:?}");
@@ -210,6 +218,9 @@ fn new_valid_sync_reports_an_unusable_root_without_saving() {
     let other = world.dots().arg("sync").output().unwrap();
     assert_code(&other, 0);
     assert!(text(&other.stdout).contains("local-only"), "{other:?}");
+    let strict = world.dots().args(["sync", "--strict"]).output().unwrap();
+    assert_code(&strict, 1);
+    assert!(text(&strict.stdout).contains("local-only"), "{strict:?}");
     let receipts = state(&world).join("receipts");
     let prior = fs::read_dir(&receipts)
         .unwrap()

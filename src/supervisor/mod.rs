@@ -17,7 +17,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::Ctx;
-use crate::report::{Command as ReportCommand, Issue, StageId};
+use crate::report::{Issue, StageId};
 use crate::run::{Policy, exit_code};
 use logs::Logs;
 use pipe::{Console, Pipes};
@@ -533,7 +533,7 @@ impl<'a> Supervisor<'a> {
 
     pub(crate) fn complete(
         &self,
-        command: Option<ReportCommand>,
+        cancel_status: Option<u8>,
         status: u8,
         flush: impl FnOnce(),
     ) -> Completion {
@@ -550,11 +550,7 @@ impl<'a> Supervisor<'a> {
         let state = self.state();
         match &state.cancel {
             Some(cancel) => Completion {
-                status: if command == Some(ReportCommand::Sync) {
-                    0
-                } else {
-                    cancel.status.unwrap_or(130)
-                },
+                status: cancel_status.or(cancel.status).unwrap_or(130),
                 cancelled: true,
             },
             None => Completion {

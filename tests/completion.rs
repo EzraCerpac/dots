@@ -295,6 +295,9 @@ fn new_completion_contract_grammar() {
     fs::create_dir(world.cwd().join("--bogus")).unwrap();
     for (line, values) in [
         ("dots ro", &["root"][..]),
+        ("dots sync --s", &["--strict"]),
+        ("dots sync --strict --l", &[]),
+        ("dots sync --last --s", &[]),
         ("dots atuin", &[]),
         ("dots publi", &[]),
         ("dots profile --profile se", &["server"]),

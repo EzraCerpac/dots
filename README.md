@@ -152,6 +152,7 @@ Machine-local files stay out of the repository, and encrypted settings history l
 - **`dots remove`** uninstalls and forgets software, or puts an adopted file back as a regular file.
   `--dry-run` shows what it would do and `--keep-installed` drops only the declaration.
 - **`dots sync`** shares your edits on the `dev` branch after a gitleaks scan and applies what the other machines shared.
+  In scripts, use [`dots sync --strict`](docs/sync.md#exit-status) to require a completed shared sync. An already current checkout counts as success.
   Reviewed changes reach `main` through pull requests. [The sync guide](docs/sync.md) explains a run and its receipt.
 
 `dots help` lists every command, including your configuration's own; [the command reference](docs/contract.md#command-reference) describes each.

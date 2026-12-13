@@ -60,7 +60,7 @@ A configuration is a mise config directory.
 
 `dots` resolves that choice to a physical path and exports it as `DOTS_ROOT` to every child.
 When `config.toml` is absent there, a command that needs the configuration stops with exit status 2 and a line naming the path.
-These do not need it: bare `dots`, `init`, `help`, `--version`, `completions`, `bundle`, `brew`, `install-release-app`, `status` (which prints its program list first), and `sync` (which always exits 0).
+These do not need it: bare `dots`, `init`, `help`, `--version`, `completions`, `bundle`, `brew`, `install-release-app`, `status` (which prints its program list first), and `sync` (which reports a missing configuration in its receipt).
 All other built-in commands, helper subcommands and configuration commands need it.
 mise runs as a child rooted in the configuration, with `MISE_CONFIG_DIR` set to the root.
 **Changed from 0.3.5:** every command except `dots bootstrap persist-selected` ignores the caller's `MISE_ENV`, so a project's environment selector cannot leak in; the machine's own selection comes from the files it persisted.
@@ -243,7 +243,7 @@ The remote step:
 | set | absent | Diagnostic: there is no `origin` for the configured remote |
 | set | present, not matching | Diagnostic: `origin` points somewhere other than the configured repository |
 
-In local-only mode, `dots up` skips its sync stage with one line, and `dots sync` exits 0 after a one-line receipt that says how to add a remote.
+In local-only mode, `dots up` skips its sync stage with one line, and `dots sync` exits 0 by default or 1 with `--strict` after a one-line receipt that says how to add a remote.
 Local-only `dots sync` skips its entire pipeline: it saves no history and captures no copies, makes no network call, scan or commit, and applies nothing.
 **Changed from 0.4.0:** in local-only mode, `dots up` still skips its sync stage and runs both settings checkpoints, and applies the declared dotfiles locally in a separate Apply dotfiles stage, without fetching or pushing; see [`dots up`](#dots-up).
 Once a configuration names a remote or has an `origin`, it is never local-only: a remote that cannot be reached is reported as offline, and the work waits for the next run.
@@ -321,7 +321,7 @@ A read-only command never installs a tool.
 | `dots sync --last` | R/O | Replays the most recent sync receipt |
 | `dots up [--mas]`, `dots update` | M, C, (R: pushes `dev` when shared), (D: hooks and recipes), report | [`dots up`](#dots-up) |
 | `dots up --last` | R/O | **Changed from 0.4.0:** prints the most recent `dots up` report and exits with the status recorded in it |
-| `dots sync` | C, M, (R: pushes `dev` when shared), report | [`dots sync`](#dots-sync) |
+| `dots sync [--strict]` | C, M, (R: pushes `dev` when shared), report | [`dots sync`](#dots-sync) |
 | `dots test [ARGS...]` | D, report | Runs `tests/run` |
 | `dots add [SELECTOR] [--asset GLOB] SOFTWARE...` | M, C, report | Installs the software, then records it |
 | `dots add [SELECTOR] FILE...` | M, C, report | **New in 0.5.** Takes an existing dotfile under management |
@@ -361,15 +361,18 @@ Without one, `dots menu`, `dots publish`, `dots plan` or `dots apply` is an unkn
 
 | Status | Meaning |
 | --- | --- |
-| 0 | Success, which includes a run whose only problems are stages that were deferred or skipped |
-| 1 | Failure, which includes a program missing for the requested action |
+| 0 | Success, which includes a run whose only problems are stages that were deferred or skipped, except with `sync --strict` |
+| 1 | Failure, which includes a program missing for the requested action or skipped or incomplete sharing with `sync --strict` |
 | 2 | An error of usage or configuration: an unknown command or option, invalid arguments, no configuration, invalid `[vars]`, or no mise |
 | 3 | Deferred: `dots enroll-history` when no tracked file belongs to this machine, or when no recipient exists besides this machine's own key; `dots brew defer-for-admin`; a deferral inside `dots brew update-cask` |
 | 4 | Skipped: a `dots brew` command that installs, updates or holds, run anywhere but macOS |
 
 A configuration command, `dots test` and `dots mise` each exit with their child's status.
 `dots up` and `dots bootstrap` exit 0 when each stage completed, was skipped or was deferred, and 1 when any stage failed.
-With valid arguments, `dots sync` always exits 0, even for a missing configuration, a missing mise or gitleaks, or a stopped run; the receipt carries the problem.
+With valid arguments, `dots sync` exits 0 by default, even for a missing configuration, a missing mise or gitleaks, or a stopped run; the receipt carries the problem.
+`dots sync --strict` exits 0 only when the remote confirms `dev` and the shared sync completes, including when already current.
+A startup failure, skipped sharing (including local-only mode), a deferred or stopped run, or incomplete work after a confirmed push exits 1.
+Cancellation exits 130. The saved report records the command’s exit status.
 With invalid arguments, `dots sync` exits 2.
 If Ctrl-Z suspends `dots` in a session that has no job-control shell, resume it by sending `SIGCONT` to the `dots` process from another session.
 Ctrl-C cancels the whole process group of each active stage, such as an App Store stage that runs alongside others under `--mas`.
@@ -379,12 +382,12 @@ Ctrl-C keeps cancelling while descendants owned by a stage drain its output afte
 Cancellation does not count as a stage failure, so the rule above for `dots up` and `dots bootstrap` does not cover it.
 When `dots` handles a cancellation for a command it supervises, it records the command as cancelled, and the command exits with the first of these statuses that applies:
 
-1. `dots sync` exits 0, with the stopped run recorded in its receipt.
+1. `dots sync` exits 0 by default or 130 with `--strict`, with the stopped run recorded in its receipt.
 2. If the interrupted foreground child exits with a nonzero status of its own, `dots` exits with exactly that status; cleaning up the other active stages does not replace it.
 3. Otherwise `dots` exits 130, even when the leading process returns 0 while cleanup is still under way.
 
 **Changed in 0.4.0:** `dots` handles the interrupt of a command it supervises, waits for cleanup, and then exits 130.
-0.4.0 exits 130 whatever the child returns, 0 included, and for a supervised `dots sync` as well; 0.5 keeps the child's own nonzero status and the sync status 0 described above.
+0.4.0 exits 130 whatever the child returns, 0 included, and for a supervised `dots sync` as well; 0.5 keeps the child's own nonzero status and the sync statuses described above.
 If signalling is refused, `dots` warns on stderr that the command's processes may still be running.
 A cancelled `dots remote` states on stderr and in its report that the remote host's state is unknown and needs inspecting before a retry.
 **Changed from 0.3.5:** `dots bundle` usage errors exit 2 rather than 1.
@@ -527,14 +530,14 @@ Changes to packages, tools and the standalone mise come from comparing the state
 
 ### `dots sync`
 
-`dots sync` accepts no argument other than `--last`.
+`dots sync` accepts `--strict` for scripts or `--last` for replay. Giving both exits 2.
 
 #### Checkout shape
 
 - The checkout is a plain Git checkout at the root of the repository, with `HEAD` on `dev` and at least one commit.
 - Sync stops with a single line on a detached `HEAD`, on a branch other than `dev` apart from the case below, with a `.jj` directory, or with state left by a pre-0.5 sync layout.
 - `dots bootstrap`, and a shared sync before anything else, move a checkout that is still on `main`, exactly at `origin/main`, with no edits and no local `dev` that disagrees, to `dev`.
-  Sync first checks that any `dots_source_repo` in the incoming `dev` still matches this checkout's `origin`, and validates the tree of that `dev` against this machine's local files; when either check fails, the checkout stays on `main` and the stopped sync exits 0 like any other.
+  Sync first checks that any `dots_source_repo` in the incoming `dev` still matches this checkout's `origin`, and validates the tree of that `dev` against this machine's local files; when either check fails, the checkout stays on `main` and the stopped sync exits 0 by default or 1 with `--strict`.
   The new `dev` starts at exactly the `origin/dev` commit that passed both checks.
   After a switch, its receipt opens with one line saying so, and it reports the change of configuration revision, if any.
   When `origin` has no `dev`, the new `dev` starts at `main` and the run pushes it as described under [Remotes](#remotes).
@@ -609,7 +612,7 @@ Every issue comes with a diagnostic and a recovery action.
 #### Receipt
 
 - Every finished sync, including the one inside `dots up`, prints a receipt and records it, with private permissions, for replay.
-- If recording fails, sync still prints this run's receipt, warns that it could not be saved for replay, and exits 0; the run's outcome stays the same, and `sync --last` may show an earlier sync or none.
+- If recording fails, sync still prints this run's receipt, warns that it could not be saved for replay, and keeps the run’s exit status. `sync --last` may show an earlier sync or none.
 - A clean receipt is a one-line summary of local work, incoming changes and the push.
 - When the run has issues, the receipt prints them, with their next actions, ahead of the summary.
 - After a confirmed push, the live and replayed receipts list automatically resolved conflicts by published winner (`dev`, then `main`), with the affected paths and each merge's original first-parent revision.

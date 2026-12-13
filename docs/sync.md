@@ -80,7 +80,7 @@ Sync works on one shape only: a plain Git checkout at the repository root, with 
 - The installer's `--from` clones `dev` when the remote has it, and otherwise `main`.
   A checkout that is still on `main`, exactly at `origin/main`, with no edits and no local `dev` that disagrees, is switched to `dev` by `dots bootstrap`, or by the next shared sync.
   Before it switches, sync checks that any `dots_source_repo` in the incoming `dev` still matches this checkout's `origin`, and validates that `dev` against this machine's local files.
-  If either check fails, the checkout stays on `main` and the stopped sync still exits 0; after a switch, its receipt begins with one line saying so.
+  If either check fails, the checkout stays on `main` and the stopped sync exits 0 by default; after a switch, its receipt begins with one line saying so.
   When `origin` has no `dev` yet, sync creates `dev` from `main` and pushes it.
   Every other checkout gets a one-time conversion by hand, which keeps its edits and unpushed commits.
 - Sync skips with one line during a merge, rebase, cherry-pick, revert or bisect, and while another sync holds the lock for the same repository.
@@ -115,7 +115,7 @@ Convert the checkout before you run sync again:
 3. **Candidate.** Builds a candidate commit from every tracked or unignored public edit, leaving machine-local files out, without moving `dev` or the real index.
    Your staging stays as you left it.
    When Git cannot tell who you are and `user.useConfigOnly` is false or unset, sync gives its own commit only the missing name or email, as `dots` and `dots@localhost`; it writes no Git configuration, and any configured value wins.
-   With `user.useConfigOnly` set to true and no identity, there is no fallback: nothing is published, sync still exits 0, and the receipt shows Git's first error line, with any credentials in a URL removed.
+   With `user.useConfigOnly` set to true and no identity, there is no fallback: nothing is published, sync exits 0 by default, and the receipt shows Git's first error line, with any credentials in a URL removed.
    When a path bound for the clean candidate has a staged version that differs from its unstaged one, settle the two before that path can be shared.
 4. **Scan.** Scans the candidate with gitleaks before `dev` or the index advances.
    A flagged file stays on disk and out of the candidate, and the rest is scanned again; only a clean candidate becomes `dev`.
@@ -222,7 +222,7 @@ Saved locally
 When stdin and stdout are terminals, a standalone sync without `--plain` may show complete small text diffs for up to two paths and twelve displayed lines.
 A patch appears only when gitleaks returns a clean JSON report for both file versions and for the displayed text; screening has three seconds.
 Piped output, `--plain` output and saved reports carry metadata only, never file contents.
-When recording the receipt fails, sync still prints this run's receipt, warns that it could not save it for replay, and exits 0; `dots sync --last` may then show an earlier sync or none.
+When recording the receipt fails, sync still prints this run's receipt, warns that it could not save it for replay, and keeps the run’s exit status. `dots sync --last` may then show an earlier sync or none.
 
 `dots sync --last` only replays the latest receipt for this checkout from the recorded Git revisions, without the network and without mise.
 When piped or run with `--plain`, the replay prints every path in every group.
@@ -261,8 +261,17 @@ Issue lines carry `dots`' own diagnostics, never raw Git, mise or gitleaks outpu
 
 ## Exit status
 
-`dots sync` with valid arguments always exits 0, including a missing configuration, a missing mise or gitleaks, a stopped run, a cancelled one and a receipt that could not be saved; the receipt carries the problem.
-Invalid arguments make it exit 2, and `--help` or `-h` prints its usage.
+By default, `dots sync` with valid arguments exits 0, including a missing configuration, a missing mise or gitleaks, a stopped run, a cancelled one and a receipt that could not be saved; the receipt carries the problem.
+
+Use `dots sync --strict` in scripts that depend on sharing.
+It exits 0 only when the remote confirms `dev` and sync finishes, including when everything was already up to date.
+It exits 1 if sync cannot start, skips sharing (including local-only mode), stops or leaves work unfinished.
+For example, a confirmed push followed by a failed dotfile apply exits 1.
+Cancellation exits 130 after cleanup.
+The saved report records the same status. A warning about saving the receipt does not change it.
+
+Invalid arguments, including `--strict` together with `--last`, exit 2. `--help` or `-h` prints usage.
+
 Within `dots up`, any sync problem defers the sync stage instead.
 The stage appears under "Needs attention", later stages that do not depend on it still run, and the deferral alone never makes `dots up` exit 1.
 After cancellation, no further stage starts.

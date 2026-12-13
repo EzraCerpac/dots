@@ -1,5 +1,6 @@
 use super::*;
 use crate::Env;
+use crate::report::Command as ReportCommand;
 use std::fs;
 use std::path::Path;
 
@@ -96,7 +97,7 @@ fn cancellation_during_drain_ignores_exited_foreground_and_retires_other_groups(
                 .kind(),
             io::ErrorKind::Interrupted,
         );
-        let result = supervisor.complete(Some(ReportCommand::Up), 1, || {});
+        let result = supervisor.complete(None, 1, || {});
         assert!(supervisor.state().children.is_empty());
         (
             result,
@@ -148,15 +149,17 @@ fn active_foreground_status_wins_over_fallback_and_sync_remains_zero() {
         });
         let ready = wait_until(|| ready_path.exists());
         supervisor.state().cancel(Some(libc::SIGINT), None);
-        let result = supervisor.complete(Some(ReportCommand::Up), 1, || {});
+        let result = supervisor.complete(None, 1, || {});
         assert!(ready, "foreground did not register its interrupt trap");
         let native = worker.join().unwrap();
         assert_eq!(native.code(), Some(23), "{native:?}");
         assert!(result.cancelled);
         assert_eq!(result.status, 23);
-        let sync = supervisor.complete(Some(ReportCommand::Sync), 1, || {});
+        let sync = supervisor.complete(Some(0), 1, || {});
         assert!(sync.cancelled);
         assert_eq!(sync.status, 0);
+        let strict = supervisor.complete(Some(130), 1, || {});
+        assert_eq!(strict.status, 130);
     });
 }
 
@@ -586,7 +589,7 @@ fn captured_foreground_interrupt_escalates_against_ignoring_leader() {
             let entry = *state.children.first().unwrap();
             state.terminal_interrupt(entry, false);
         }
-        let result = supervisor.complete(Some(ReportCommand::Up), 1, || {});
+        let result = supervisor.complete(None, 1, || {});
         assert!(registered);
         let exit = worker.join().unwrap();
         assert_eq!(

@@ -167,7 +167,8 @@ pub fn tree() -> Command {
             .arg(flag("last", "Print the last update report")))
         .subcommand(sub("sync", "Share configuration edits and apply others' changes")
             .arg(flag("last", "Replay the latest receipt without the network"))
-            .after_help("A sync with valid arguments always exits 0."))
+            .arg(flag("strict", "Require a completed shared sync, including already up to date").conflicts_with("last"))
+            .after_help("By default, valid runs exit 0. With --strict, skipped or incomplete sync exits 1 and cancellation exits 130."))
         .subcommand(pass_through("test", "Run the configuration's tests/run"))
         .subcommand(scopes(sub("add", "Install software or adopt a dotfile, and record it"),
             "Record in config.toml, for every profile", "Record in config.PROFILE.toml", "Record in FILE")
@@ -690,7 +691,7 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
             } else {
                 receipt::startup_failure(&error);
             }
-            return Ok(0);
+            return Ok(u8::from(args.get_flag("strict")));
         }
         Err(error) => return Err(error),
     };

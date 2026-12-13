@@ -23,13 +23,14 @@ A README that has hooks source shell libraries from a manager directory was writ
 ## Safe and unsafe commands
 
 The commands below only look at the configuration or preview a change.
-A few keep a private report, and any `dots` invocation may refresh agent skill links.
+A few keep a private report, and most may refresh agent skill links. `dots up --dry-run` does neither.
 
 ```sh
 dots status                     # programs, profile, source, packages, tools, dotfiles, history, skill links
 dots mise bootstrap plan        # mise's bootstrap plan for this machine
 dots sync --last                # the latest sync receipt, without network or mise
 dots up --last                  # the last dots up report
+dots up --dry-run               # local edits, declarations and selected hooks, offline
 dots remove --dry-run TARGET    # what removing TARGET would do
 ```
 

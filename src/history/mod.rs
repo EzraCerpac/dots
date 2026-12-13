@@ -20,6 +20,7 @@ use keys::LocalSettings;
 use native::{Native, exists};
 
 pub use checkpoint::{Checkpoint, CheckpointFailure, checkpoint, checkpoint_classified};
+pub(crate) use recipient_config::files as config_files;
 
 pub struct Restore<'a> {
     pub machine: &'a str,

@@ -635,6 +635,26 @@ fn new_status_does_not_assume_unfiltered_differences_block_main() {
             && !status.contains("uncommitted edits"),
         "{status}"
     );
+    output(world.git().args(["branch", "-m", "dev"]), 0);
+    let preview = || {
+        let output = output(with_mise(&world).args(["up", "--dry-run"]), 0);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.contains("Possible edits")
+                && text.contains("Git filters skipped")
+                && text.contains("\"file\""),
+            "{text}"
+        );
+        text
+    };
+    preview();
+    fs::write(
+        root.join("config.toml"),
+        "[vars]\ndots_profiles='laptop server'\n# edit\n",
+    )
+    .unwrap();
+    assert!(preview().contains("\"config.toml\""));
+    assert!(!world.home().join("filter-ran").exists());
 }
 
 #[test]

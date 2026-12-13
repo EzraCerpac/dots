@@ -1,6 +1,7 @@
 mod app_store;
 mod manager;
 mod packages;
+mod preview;
 mod tools;
 
 use std::collections::BTreeMap;
@@ -23,9 +24,12 @@ type Versions = BTreeMap<String, String>;
 type Step = Result<Outcome, Issue>;
 
 pub fn up(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
-    Config::read(ctx)?;
-    Mise::new(ctx)?;
+    let config = Config::read(ctx)?;
     let mas = args.get_flag("mas");
+    if args.get_flag("dry-run") {
+        return preview::show(ctx, config, mas);
+    }
+    Mise::new(ctx)?;
     let run = Run::begin(ctx, Sink::Report(report::Command::Up)).with_rerun(if mas {
         "dots up --mas"
     } else {
@@ -43,6 +47,7 @@ pub fn up(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
 
 struct Config {
     vars: Vars,
+    environments: String,
     profile: String,
     exceptions: Exceptions,
 }
@@ -54,6 +59,7 @@ impl Config {
         let exceptions = Exceptions::read(&ctx.root)?;
         Ok(Self {
             vars,
+            environments: selection.active_environments(),
             profile: selection.profile.unwrap_or_default(),
             exceptions,
         })

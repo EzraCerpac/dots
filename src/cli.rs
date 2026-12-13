@@ -163,6 +163,7 @@ pub fn tree() -> Command {
         .subcommand(sub("status", "Show programs, profile and this machine's state"))
         .subcommand(globals(sub("up", "Checkpoint settings, apply configuration, and update packages, tools, hooks and mise"))
             .visible_alias("update")
+            .arg(flag("dry-run", "Preview local edits, declarations and hooks without making changes").conflicts_with("last"))
             .arg(flag("mas", "Include Mac App Store updates (macOS)").conflicts_with("last"))
             .arg(flag("last", "Print the last update report")))
         .subcommand(sub("sync", "Share configuration edits and apply others' changes")
@@ -533,10 +534,10 @@ fn validate_requests(name: &str, args: &ArgMatches) -> Result<(), Fail> {
 }
 
 fn context(flags: Flags) -> Result<Ctx, Fail> {
-    context_at(flags, None)
+    context_at(flags, None, true)
 }
 
-fn context_at(flags: Flags, directory: Option<&Path>) -> Result<Ctx, Fail> {
+fn context_at(flags: Flags, directory: Option<&Path>, refresh: bool) -> Result<Ctx, Fail> {
     let env = Env::current()
         .map_err(|error| Fail::new(1, format!("could not read the current directory: {error}")))?;
     let root = match directory {
@@ -544,7 +545,7 @@ fn context_at(flags: Flags, directory: Option<&Path>) -> Result<Ctx, Fail> {
         None => Root::resolve(&env)?,
     };
     let ctx = Ctx { env, root, flags };
-    if let Err(error) = skill::refresh(&ctx) {
+    if refresh && let Err(error) = skill::refresh(&ctx) {
         eprintln!("dots: {error}");
     }
     Ok(ctx)
@@ -623,7 +624,9 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
             if known.is_none() {
                 return print_help();
             }
-            if !matches!(known.map(Command::get_name), Some("completions")) {
+            let preview = known.is_some_and(|c| c.get_name() == "up")
+                && argv.iter().any(|arg| arg == "--dry-run");
+            if !preview && !matches!(known.map(Command::get_name), Some("completions")) {
                 let _ = context(Flags::default());
             }
             return print(&error.to_string());
@@ -683,7 +686,8 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
     } else {
         None
     };
-    let ctx = match context_at(flags, directory) {
+    let preview = name == "up" && args.get_flag("dry-run");
+    let ctx = match context_at(flags, directory, !preview) {
         Ok(ctx) => ctx,
         Err(error) if name == "sync" => {
             if args.get_flag("last") {

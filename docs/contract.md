@@ -60,7 +60,7 @@ A configuration is a mise config directory.
 
 `dots` resolves that choice to a physical path and exports it as `DOTS_ROOT` to every child.
 When `config.toml` is absent there, a command that needs the configuration stops with exit status 2 and a line naming the path.
-These do not need it: bare `dots`, `init`, `help`, `--version`, `completions`, `bundle`, `brew`, `install-release-app`, `status` (which prints its program list first), and `sync` (which reports a missing configuration in its receipt).
+These do not need it: bare `dots`, `init`, `help`, `--version`, `completions`, `bundle`, `brew`, `install-release-app`, `status` (which prints its program list when configuration is missing), and `sync` (which reports a missing configuration in its receipt).
 All other built-in commands, helper subcommands and configuration commands need it.
 mise runs as a child rooted in the configuration, with `MISE_CONFIG_DIR` set to the root.
 **Changed from 0.3.5:** every command except `dots bootstrap persist-selected` ignores the caller's `MISE_ENV`, so a project's environment selector cannot leak in; the machine's own selection comes from the files it persisted.
@@ -138,7 +138,7 @@ Commands use `SETUP_PROFILE` and `SETUP_MACHINE_ID` from the environment when th
 | `dots add` | Only software | Software or an existing file |
 | `dots remove ./FILE` | Taken as a software name that no declaration matches | Puts an adopted file back in place |
 | A missing program | Often just the child's own error, such as a failed `mise exec` | A single line that names the program and the action |
-| `dots status` | Has no program list | Lists program versions, shows an optional version it cannot read as `version unavailable`, and lists each missing program with the commands that need it |
+| `dots status` | Has no program list | With `--verbose`, lists program versions, shows an optional version it cannot read as `version unavailable`, and lists each missing program with the commands that need it |
 | Internal commands in the quickstart | Needed | None needed |
 
 With only mise and Git installed, the local quickstart is:
@@ -317,7 +317,7 @@ A read-only command never installs a tool.
 | `dots --version` | R/O | Prints the version and how `dots` was installed |
 | `dots reports [COMMAND]` | R/O | **Changed from 0.4.0:** prints one listing, newest first, whether to a terminal, a pipe or a redirected file. Exits 0 when the listing is valid and 2 on an invalid filter or usage |
 | `dots completions bash\|zsh\|fish` | R/O | **New in 0.4.0.** Prints the script for shell completion |
-| `dots status` | R/O, report | Shows programs, profile, source, packages, tools, dotfiles, history and exceptions |
+| `dots status` | R/O, report | Summarizes local state and next actions. Use `dots --verbose status` for the inventory |
 | `dots sync --last` | R/O | Replays the most recent sync receipt |
 | `dots up [--mas]`, `dots update` | M, C, (R: pushes `dev` when shared), (D: hooks and recipes), report | [`dots up`](#dots-up) |
 | `dots up --last` | R/O | **Changed from 0.4.0:** prints the most recent `dots up` report and exits with the status recorded in it |
@@ -457,13 +457,24 @@ It prints the version and the way `dots` was installed: `homebrew`, `mise` or `c
 
 ### `dots status`
 
-It prints the program list first, followed by the version, the agent skill links, the selected profile and machine ID, the source mode and repository, the state of declared packages, the tool state, the dotfile and history state, and the installer exceptions.
+`dots status` names the host, profile and machine ID, then shows source state and counts by state for agent skill links, packages, tools, dotfiles, history and installer exceptions.
+It shows up to three items needing attention per group with their next actions.
+`dots --verbose status` prints the full inventory, including program versions, the manager version, skill links and each declared item.
+
+Source inspection uses local Git data only.
+It distinguishes uncommitted edits from commits on `dev` missing from the cached `origin/dev`.
+Without that ref the count is unknown.
+It checks the checkout, origin and push URLs before suggesting sync, including whether a clean `main` qualifies for switching to `dev`.
+It checks whether another worktree holds `dev` and reports uncertainty when only skipped Git filters could explain the apparent edits.
+It leaves submodule working trees untouched and cannot confirm a clean `main` when the index contains submodules.
+It never fetches or switches branches, and cannot predict remote changes or the result of sync validation.
+
 Without a configuration, it prints the program list and exits 2.
 With a configuration but no usable mise, it prints the program list, the version and the skill links, and then exits 2.
 Otherwise it exits 1 when a section fails, and 0 when every section succeeded or merely needs attention.
 Neither a missing optional program nor a source diagnostic fails it.
 **New in 0.5:** when a found optional program's version cannot be read, the program list gives it the informational label `version unavailable`.
-**Changed in 0.4.0:** it names the host and profile, prints each item once under its group with its status and summary, and puts beneath it any action the item supplies, even for an item that is ok, such as a pending sync.
+The verbose inventory prints each item once under its group with its status, summary and any next action.
 Each of these fields appears as a single line free of control characters.
 A selected profile missing from `dots_profiles` produces one diagnostic on stderr and exit status 2, and the report keeps that diagnosis and its next action as a startup issue.
 **Changed from 0.3.5:** the program list is new, and the Atuin section has been removed.
@@ -692,7 +703,7 @@ Otherwise it refuses the following, with exit status 2 and no change:
 It then copies the target's bytes and mode to the source, adds the declaration while keeping every other byte, comment and the order of the file, and replaces the target with a symlink to the source.
 If the target changes meanwhile, or any step fails, `dots add` restores the original target, removes the source and declaration it added, never overwrites a file it did not create, and exits 1.
 After an interruption, a rerun either completes the adoption or reports exactly what remains to reconcile.
-The target is then a link, and `dots status` lists it.
+The target is then a link, and `dots --verbose status` lists it.
 The next sync, which scans the new source first, carries it to other machines; if the scan flags the new source, its new declaration stays out of the shared commit as well.
 
 ### `dots remove TARGET...`
@@ -1308,7 +1319,7 @@ On every invocation except `dots completions` and shell completion, `dots` keeps
 A directory, a file or any other link at those paths is the user's; `dots` leaves it alone and says so once.
 `dots` never creates the configuration root of either agent, `${CLAUDE_CONFIG_DIR:-~/.claude}` or `${CODEX_HOME:-~/.codex}`.
 When the Codex configuration root exists, `dots` may create `~/.agents/skills` even though `~/.agents` is missing, as long as the link's parent resolves inside `~/.agents`.
-`dots status` shows every link.
+`dots --verbose status` shows every link.
 Setting `DOTS_SKILL_LINKS=0` turns linking off.
 
 ## mise behaviour this contract relies on

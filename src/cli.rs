@@ -708,7 +708,7 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
         "reports" => ui::reports(&ctx, args),
         "up" if args.get_flag("last") => ui::last(&ctx, args),
         "up" => update::up(&ctx, args),
-        "status" => inspect::status(&ctx, args),
+        "status" => inspect::status(ctx),
         "test" => inspect::test(&ctx, tail),
         "retire-dotfiles" => inspect::retire_dotfiles(&ctx, args),
         "exceptions" => exceptions::install(&ctx, args),

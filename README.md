@@ -14,11 +14,15 @@
   Your own skills are ordinary files: adopt them with `dots add` and they sync like any dotfile; `dots` does not install them for you.
 
 ```sh
+dots status                            # see what needs attention on this machine
 dots up                                # bring this machine up to date
 dots add ripgrep                       # install a tool and record it
 dots add ~/.config/app/settings.toml   # adopt an existing file that is safe to share
 dots sync                              # scan and share your edits, take the other machines'
 ```
+
+`dots status` shows local edits and compares commits with the last known `origin/dev` without fetching.
+Use `dots --verbose status` for the full list of programs, packages, tools and files.
 
 ## Install
 

@@ -7,6 +7,7 @@ mod merge;
 mod remote;
 mod snapshot;
 pub(crate) mod source;
+pub(crate) mod status;
 mod validation;
 
 #[cfg(test)]
@@ -154,20 +155,25 @@ fn load_source(ctx: &Ctx) -> Result<Option<Shared>, Note> {
         return Err(problem);
     }
     let origin = read_origin(ctx, &git)?;
-    if origin.is_none()
+    check_branch(&checkout, origin.is_some())?;
+    Ok(origin.map(|_| Shared { dir, common }))
+}
+
+fn check_branch(checkout: &CheckoutShape, shared: bool) -> Result<(), Note> {
+    if !shared
         && checkout
             .head
             .as_deref()
             .is_some_and(|head| head == "refs/heads/dev" || head == "refs/heads/main")
     {
-        return Ok(None);
+        return Ok(());
     }
-    if !(origin.is_some() && can_select_dev(&checkout))
-        && let Some(problem) = shared_shape_problem(&checkout)
+    if !(shared && can_select_dev(checkout))
+        && let Some(problem) = shared_shape_problem(checkout)
     {
         return Err(problem);
     }
-    Ok(origin.map(|_| Shared { dir, common }))
+    Ok(())
 }
 
 fn can_select_dev(shape: &CheckoutShape) -> bool {
@@ -389,6 +395,22 @@ fn checkpoint(run: &Run<'_>, stage: StageId, receipt: &mut Receipt) -> bool {
     false
 }
 
+fn check_metadata(git: &Git<'_>, dir: &Path, common: &Path) -> Result<(), Note> {
+    let root = git
+        .root()
+        .canonicalize()
+        .or_note("Could not verify the source checkout directory", GIT)?;
+    for metadata in [dir, common] {
+        if metadata.starts_with(&root) && !metadata.starts_with(root.join(".git")) {
+            return Err(Note::new(
+                "Git metadata is inside a publishable checkout path",
+                "Move Git metadata outside the worktree or into .git, then rerun dots sync.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn synchronize(
     run: &Run<'_>,
     stage: StageId,
@@ -415,18 +437,7 @@ fn synchronize(
             GIT,
         ));
     }
-    let root = git
-        .root()
-        .canonicalize()
-        .or_note("Could not verify the source checkout directory", GIT)?;
-    for metadata in [&shared.dir, &shared.common] {
-        if metadata.starts_with(&root) && !metadata.starts_with(root.join(".git")) {
-            return Err(Note::new(
-                "Git metadata is inside a publishable checkout path",
-                "Move Git metadata outside the worktree or into .git, then rerun dots sync.",
-            ));
-        }
-    }
+    check_metadata(&git, &shared.dir, &shared.common)?;
     let checked_shape = if can_select_dev(&checked_shape)
         && !checkout::has_pending(&shared.dir)
         && !dotfiles::has_pending(&shared.dir)

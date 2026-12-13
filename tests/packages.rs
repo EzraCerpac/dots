@@ -1316,7 +1316,7 @@ fn new_status_lists_the_adopted_target() {
             .output()
             .unwrap(),
     );
-    let output = success(dots(&world).arg("status").output().unwrap());
+    let output = success(dots(&world).args(["--verbose", "status"]).output().unwrap());
     assert!(output.contains("status-fixture"), "{output}");
 }
 

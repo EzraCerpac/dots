@@ -997,7 +997,7 @@ sync_case!(active unchanged_independent_hunks_merge_on_both_machines, || {
     let f = Repo::new();
     f.write(&f.a, "text", TEXT.replacen("one", "ONE", 1));
     f.publish("text", TEXT.replace("seven", "SEVEN"));
-    f.sync(&f.a);
+    absent(&f.sync(&f.a), "Auto-resolved");
     f.sync(&f.b);
     let merged = TEXT.replacen("one", "ONE", 1).replace("seven", "SEVEN");
     assert_eq!(read(&f.a.join("text")), merged);
@@ -1005,6 +1005,25 @@ sync_case!(active unchanged_independent_hunks_merge_on_both_machines, || {
     assert_eq!(f.blob("dev", "text"), merged.trim_end());
     f.clean(&f.a);
     f.clean(&f.b);
+});
+
+sync_case!(active new_conflict_receipts_identify_each_merge_parent, || {
+    let f = Repo::new();
+    f.write(&f.a, "text", TEXT.replace("one", "mine"));
+    let local = f.commit(&f.a, "Local edit");
+    f.publish("text", TEXT.replace("one", "peer"));
+    f.reviewed("text", TEXT.replace("one", "reviewed"));
+    let live = f.sync(&f.a);
+    let dev = f.git(&f.a, &["rev-parse", "HEAD^1"]);
+    for report in [live, f.replay(&f.a)] {
+        for (side, original) in [("dev", &local), ("main", &dev)] {
+            has(&report, &format!("Auto-resolved conflicts in favor of published {side}\n  Original revision: {original}\n  text\n"));
+        }
+        absent(&report, "mine");
+        absent(&report, "reviewed");
+    }
+    assert_eq!(f.blob(&dev, "text"), TEXT.replace("one", "peer").trim_end());
+    absent(&f.sync(&f.a), "Auto-resolved");
 });
 
 fn merged_conflict(f: &Repo, receipt: &str) {
@@ -1094,6 +1113,23 @@ fn one_push_race(f: &Repo, update: &str) {
         sh(&f.b),
     ));
 }
+
+sync_case!(active new_conflict_receipts_ignore_unconfirmed_and_superseded_merges, || {
+    let f = Repo::new();
+    f.write(&f.a, "text", "mine\n");
+    f.publish("text", "theirs\n");
+    f.hook(&f.a, "pre-push", "exit 1");
+    let failed = f.sync(&f.a);
+    has(&failed, "dev push unconfirmed");
+    absent(&failed, "Auto-resolved");
+    absent(&f.replay(&f.a), "Auto-resolved");
+
+    one_push_race(&f, "echo mine > text");
+    let retried = f.sync(&f.a);
+    has(&retried, "pushed dev");
+    absent(&retried, "Auto-resolved");
+    absent(&f.replay(&f.a), "Auto-resolved");
+});
 
 sync_case!(active unchanged_push_race_merges_peer_and_local_edits, || {
     let f = Repo::new();
@@ -4174,6 +4210,10 @@ copies_case!(
 
         let receipt = a.sync();
         has(&receipt, ".copied");
+        if !f.oracle {
+            absent(&receipt, "Auto-resolved");
+            has(&receipt, "published dev won");
+        }
         let message = receipt.to_ascii_lowercase();
         let lines: Vec<_> = message.lines().collect();
         assert!(

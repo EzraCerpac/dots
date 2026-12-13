@@ -329,7 +329,7 @@ fn patch_uses_verified_objects_and_screens_both_versions_and_exact_display() {
     fs::write(fixture.root.join("file"), "uncommitted content\n").unwrap();
     fs::write(fixture.root.join(".gitattributes"), "* -diff\n").unwrap();
     fixture.git(&["config", "diff.external", "/does-not-exist"]);
-    let receipt = fixture.receipt(before, after, &["file"]);
+    let mut receipt = fixture.receipt(before, after, &["file"]);
     let output = fixture.render(&receipt, false);
     assert_eq!(output, "\n  file\n    -before body\n    +after body\n");
     assert_eq!(
@@ -344,8 +344,19 @@ fn patch_uses_verified_objects_and_screens_both_versions_and_exact_display() {
         fs::read_to_string(log.with_extension("display")).unwrap(),
         output
     );
+    receipt.dev_conflicts = Some(receipt.updated[0].clone());
+    let replay = fixture.render(&receipt, true);
+    assert_eq!(replay, format!("\nOriginal → dev merge{output}"));
+    assert_eq!(
+        fs::read_to_string(log.with_extension("display")).unwrap(),
+        replay
+    );
     fixture.scanner("if [ \"$1\" = stdin ]; then printf '[{}]\\n'; else printf '[]\\n'; fi");
     assert!(fixture.render(&receipt, false).is_empty());
+    assert_eq!(
+        fixture.render(&receipt, true),
+        "\nPatch omitted for 1 file.\n"
+    );
 }
 
 #[test]

@@ -26,6 +26,10 @@ pub struct Receipt {
     /// Summary of the verified push and local-save result.
     pub outcome: String,
     pub issues: Vec<Issue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_conflicts: Option<ChangeGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_conflicts: Option<ChangeGroup>,
     pub shared: Vec<ChangeGroup>,
     pub saved: Vec<ChangeGroup>,
     pub updated: Vec<ChangeGroup>,
@@ -47,6 +51,8 @@ impl Receipt {
             checkout,
             outcome: outcome.into(),
             issues: Vec::new(),
+            dev_conflicts: None,
+            main_conflicts: None,
             shared: Vec::new(),
             saved: Vec::new(),
             updated: Vec::new(),
@@ -59,6 +65,12 @@ impl Receipt {
             recovery_files: Vec::new(),
             adopted_revision: None,
         }
+    }
+
+    fn conflicts(&self) -> impl Iterator<Item = (&'static str, &ChangeGroup)> {
+        [("dev", &self.dev_conflicts), ("main", &self.main_conflicts)]
+            .into_iter()
+            .filter_map(|(side, group)| Some((side, group.as_ref()?)))
     }
 
     fn groups(&self) -> [(&'static str, &[ChangeGroup]); 4] {
@@ -96,6 +108,10 @@ pub struct ChangeGroup {
 }
 
 impl ChangeGroup {
+    pub fn conflicts(before: &str, after: &str, paths: Vec<PathBuf>) -> Option<Self> {
+        (!paths.is_empty()).then(|| Self::new(Some(before.into()), Some(after.into()), paths))
+    }
+
     /// Endpoints are verified full commit IDs and paths are relative to the checkout.
     pub fn new(before: Option<String>, after: Option<String>, paths: Vec<PathBuf>) -> Self {
         Self {
@@ -336,6 +352,15 @@ fn metadata(receipt: &Receipt, replay: bool) -> String {
     let _ = writeln!(text, "{outcome}");
     for path in &receipt.recovery_files {
         let _ = writeln!(text, "Recovery copy at {}", path_label(path));
+    }
+    for (side, group) in receipt.conflicts() {
+        let _ = writeln!(text, "Auto-resolved conflicts in favor of published {side}");
+        if let Some(original) = &group.before {
+            let _ = writeln!(text, "  Original revision: {}", printable(original));
+        }
+        for path in &group.paths {
+            let _ = writeln!(text, "  {}", path_label(path));
+        }
     }
     for (label, groups) in receipt.groups() {
         let paths = groups.iter().flat_map(|group| &group.paths);

@@ -719,14 +719,16 @@ fn synchronize(
         }
 
         active(run)?;
-        let dev = merge::with_published(&scratch, &approved, heads.dev(), "dev").or_note(
+        let (dev, dev_conflicts) = merge::with_published(&scratch, &approved, heads.dev(), "dev")
+            .or_note(
             "Could not merge published dev in the private workspace",
             GIT,
         )?;
-        let merged = merge::with_published(&scratch, &dev, heads.main(), "main").or_note(
-            "Could not merge published main in the private workspace",
-            GIT,
-        )?;
+        let (merged, main_conflicts) = merge::with_published(&scratch, &dev, heads.main(), "main")
+            .or_note(
+                "Could not merge published main in the private workspace",
+                GIT,
+            )?;
         if merged != approved && !published.contains(&merged.as_str()) {
             let mut excluded = published.clone();
             excluded.push(&approved);
@@ -811,6 +813,9 @@ fn synchronize(
             }
         };
         if pushed {
+            // Discard the plans from rejected attempts, even if a retry succeeds.
+            receipt.dev_conflicts = ChangeGroup::conflicts(&approved, &dev, dev_conflicts);
+            receipt.main_conflicts = ChangeGroup::conflicts(&dev, &merged, main_conflicts);
             let already_shared = if peer_published_snapshot {
                 exclude_peer_shared_paths(receipt, &local_tree, &published_tree, &merged_tree)
             } else {

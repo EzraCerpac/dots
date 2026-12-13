@@ -43,14 +43,34 @@ pub(super) fn render_until(
     bytes: usize,
     deadline: Instant,
 ) -> Screened {
-    let groups: Vec<_> = receipt
-        .groups()
-        .into_iter()
-        .flat_map(|(_, groups)| groups)
-        .filter(|group| !group.paths.is_empty())
-        .cloned()
-        .collect();
-    let candidates = groups.iter().map(|group| group.paths.len()).sum::<usize>();
+    let mut groups = Vec::new();
+    if replay {
+        groups.extend(
+            receipt
+                .conflicts()
+                .map(|(side, group)| (Some(side), group.clone())),
+        );
+    }
+    for group in receipt.groups().into_iter().flat_map(|(_, groups)| groups) {
+        let mut group = group.clone();
+        if replay {
+            // A checkout update can be the very same comparison.
+            for (_, conflict) in receipt.conflicts() {
+                if group.before == conflict.before && group.after == conflict.after {
+                    group
+                        .paths
+                        .retain(|path| conflict.paths.binary_search(path).is_err());
+                }
+            }
+        }
+        if !group.paths.is_empty() {
+            groups.push((None, group));
+        }
+    }
+    let candidates = groups
+        .iter()
+        .map(|(_, group)| group.paths.len())
+        .sum::<usize>();
     if candidates == 0 || bytes < OMISSION_BYTES || (!replay && candidates > 2) {
         return Screened::default();
     }
@@ -120,7 +140,7 @@ fn collect_until(
 fn screen(
     env: &Env,
     root: &Path,
-    groups: &[ChangeGroup],
+    groups: &[(Option<&str>, ChangeGroup)],
     replay: bool,
     bytes: usize,
     budget: &Budget,
@@ -161,14 +181,19 @@ fn screen(
     };
     let mut lines = 0;
     let mut used = 0;
-    for group in groups {
+    for (side, group) in groups {
         for path in &group.paths {
             if budget.expired() {
                 return;
             }
-            let Some(patch) = prepare(&tools, root, group, path, budget) else {
+            let Some(mut patch) = prepare(&tools, root, group, path, budget) else {
                 continue;
             };
+            if let Some(side) = side {
+                patch
+                    .text
+                    .insert_str(0, &format!("\nOriginal → {side} merge"));
+            }
             let patch_lines = patch.text.lines().count();
             let extra = if replay { OMISSION_BYTES } else { 0 };
             if used + patch.text.len() + extra > bytes || (!replay && lines + patch_lines > 12) {

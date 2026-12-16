@@ -786,6 +786,8 @@ fn new_only_ref_queries_allow_git_transport_and_do_not_prompt() {
     let ref_queries = std::cell::Cell::new(0);
     publication::preflight(
         |args, access| {
+            // This checkpoint has only a host-scoped payload.
+            assert!(!matches!(args, ["rev-list", _, "--"]));
             let mut cmd = history.git(&history.store);
             cmd.env("GIT_TERMINAL_PROMPT", "1")
                 .envs(git_environment(access))
@@ -843,6 +845,15 @@ fn replace_manifest(history: &History, original: &str, donor: &str, parents: &[&
     let oid = history.tip(&history.store, &format!("{donor}:{manifest}"));
     ok(git().args(["read-tree", original]));
     ok(git().args(["update-index", "--cacheinfo", "100644", &oid, manifest]));
+    // Put ordinary configuration before the potentially tracked payload.
+    ok(git().args([
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "100644",
+        &oid,
+        "config/extra.json",
+    ]));
     let tree = text(ok(git().arg("write-tree")));
     let mut commit = git();
     commit.args([
@@ -877,11 +888,27 @@ fn new_unscoped_config_retains_tracked_provenance_from_a_published_merge_parent(
     ok(history
         .git(&history.store)
         .args(["update-ref", "refs/heads/main", &merge, &removed]));
-    let refusal = history.preflight().unwrap_err();
+    let walks = std::cell::RefCell::new(Vec::new());
+    let refusal = publication::preflight(
+        |args, access| {
+            if let ["rev-list", id, "--"] = args {
+                walks.borrow_mut().push(id.to_string());
+            }
+            history.probe(args, access)
+        },
+        BRANCH,
+        &history.origin,
+        &merge,
+        false,
+    )
+    .unwrap_err();
     assert!(
-        refusal.diagnostic.contains(path) && refusal.diagnostic.contains(&merge),
+        refusal.diagnostic.contains(&format!(
+            "plaintext or invalid encrypted payload at {path:?} in checkpoint {merge}"
+        )),
         "{refusal}"
     );
+    assert_eq!(walks.into_inner(), [independent, merge]);
     assert_eq!(history.tip(&history.remote, REMOTE_REF), old);
 }
 
@@ -899,6 +926,23 @@ fn new_plain_unscoped_config_without_tracked_provenance_is_allowed() {
         .git(&history.store)
         .args(["update-ref", "refs/heads/main", &checkpoint, &plain]));
     history.preflight().unwrap();
+    let refusal = publication::preflight(
+        |args, access| {
+            let mut output = history.probe(args, access)?;
+            if matches!(args, ["rev-list", _, "--"]) {
+                output.stdout.extend_from_slice(b"bad-ancestor\n");
+            }
+            Ok(output)
+        },
+        BRANCH,
+        &history.origin,
+        &checkpoint,
+        false,
+    )
+    .unwrap_err();
+    assert!(refusal.diagnostic.contains(&format!(
+        "cannot verify history path \"config/extra.json\" in checkpoint {checkpoint}"
+    )));
     history.empty_remote(&checkpoint);
 }
 

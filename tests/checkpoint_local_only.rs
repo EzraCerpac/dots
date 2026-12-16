@@ -148,7 +148,12 @@ fn decision_child() {
             let stage = run.start("Test checkpoint");
             let result = match history::checkpoint(&run, stage, &ctx) {
                 Ok(Checkpoint::NothingTracked) => "empty",
-                Err(_) => "blocked",
+                Err(issue) => {
+                    if let Ok(expected) = std::env::var("DOTS_TEST_DIAGNOSTIC") {
+                        assert_eq!(issue.diagnostic, expected);
+                    }
+                    "blocked"
+                }
                 Ok(Checkpoint::Saved) => "saved",
             };
             let _ = run.end(0);
@@ -163,6 +168,49 @@ fn decision_child() {
     };
     assert_eq!(actual, std::env::var("DOTS_TEST_EXPECTED").unwrap());
     println!("\n{DECISION_DONE}");
+}
+
+#[test]
+fn new_checkpoint_requires_encryption_for_every_alias() {
+    let f = Fixture::new();
+    let config = f.world.home().join("declarations.toml");
+    let absolute = f.world.home().join("setting");
+    f.write("setting", "fixture payload\n");
+    f.write(
+        "shared",
+        &serde_json::json!({
+            "entries": [{"mode": "track", "path": "~/setting", "declared_in": config}],
+            "invalid": [],
+        })
+        .to_string(),
+    );
+    let refused = || {
+        let mut child = f.seam_command("checkpoint", "blocked");
+        child.env(
+            "DOTS_TEST_DIAGNOSTIC",
+            format!(
+                "history entry ~/setting in {} must declare encrypt = true",
+                config.display()
+            ),
+        );
+        run_decision(&mut child);
+    };
+    let declarations = |first, second| {
+        format!(
+            "[dotfiles]\n'~/setting' = {{ encrypt = {first} }}\n\
+             {absolute:?} = {{ encrypt = {second} }}\n'~/other' = {{ encrypt = false }}\n"
+        )
+    };
+    for (first, second) in [(true, false), (false, true)] {
+        fs::write(&config, declarations(first, second)).unwrap();
+        refused();
+    }
+    fs::write(&config, declarations(true, true)).unwrap();
+    f.seam("checkpoint", "saved");
+
+    // Change only the policy after discovery, before the locked recheck.
+    f.write("replacement.toml", &declarations(true, false));
+    refused();
 }
 
 #[test]
@@ -768,7 +816,11 @@ fi
 # Model notice output from the live scope, including targeted status and an
 # empty local inventory.
 case "$scope" in
-    local) queue="$MISE_STATE_DIR/history-local/history/notices" ;;
+    local)
+        if [ -f "$HOME/replacement.toml" ]; then
+            mv "$HOME/replacement.toml" "$HOME/declarations.toml"
+        fi
+        queue="$MISE_STATE_DIR/history-local/history/notices" ;;
     *) queue="$MISE_STATE_DIR/history/notices" ;;
 esac
 [ ! -f "$queue" ] || cat "$queue" >&2

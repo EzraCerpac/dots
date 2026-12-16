@@ -228,71 +228,52 @@ fn discover(
             return Err(invalid("mise returned an unknown tracked history mode"));
         }
         let target = lexical_target(home, &physical_home, &entry.path)?;
+        let path = entry.path.display();
         let declared = entry.declared_in.ok_or_else(|| {
             invalid(format!(
-                "history path {} has no active encrypted declaration",
-                entry.path.display()
+                "history path {path} has no active encrypted declaration"
             ))
         })?;
         let declaring_file = expand(home, &declared)?;
+        let file = declared.display();
         if !sources.contains_key(&declaring_file) {
             let doc = fs::read_to_string(&declaring_file)
                 .ok()
                 .and_then(|text| text.parse::<DocumentMut>().ok())
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "could not read dotfile declarations in {}",
-                        declared.display()
-                    ))
-                })?;
-            sources.insert(declaring_file.clone(), doc);
-        }
-        let dotfiles = sources[&declaring_file]
-            .get("dotfiles")
-            .and_then(|item| item.as_table_like())
-            .ok_or_else(|| {
-                invalid(format!(
-                    "missing dotfile declarations in {}",
-                    declared.display()
-                ))
-            })?;
-        let mut found = false;
-        for (spelling, declaration) in dotfiles.iter() {
-            if lexical_target(home, &physical_home, Path::new(spelling))
-                .as_ref()
-                .ok()
-                != Some(&target)
-            {
-                continue;
+                .ok_or_else(|| invalid(format!("could not read dotfile declarations in {file}")))?;
+            let dotfiles = doc
+                .get("dotfiles")
+                .and_then(|item| item.as_table_like())
+                .ok_or_else(|| invalid(format!("missing dotfile declarations in {file}")))?;
+            let mut index = HashMap::new();
+            for (spelling, declaration) in dotfiles.iter() {
+                let Ok(target) = lexical_target(home, &physical_home, Path::new(spelling)) else {
+                    continue;
+                };
+                // Every spelling of a tracked path must opt in.
+                *index.entry(target).or_insert(true) &= declaration
+                    .as_table_like()
+                    .and_then(|entry| entry.get("encrypt"))
+                    .and_then(|item| item.as_bool())
+                    == Some(true);
             }
-            found = true;
-            if !declaration
-                .as_table_like()
-                .and_then(|entry| entry.get("encrypt"))
-                .and_then(|item| item.as_bool())
-                .unwrap_or(false)
-            {
-                return Err(invalid(format!(
-                    "history entry {} in {} must declare encrypt = true",
-                    entry.path.display(),
-                    declared.display()
-                )));
-            }
+            sources.insert(declaring_file.clone(), index);
         }
-        if !found {
+        let encrypted = sources[&declaring_file].get(&target).ok_or_else(|| {
+            invalid(format!(
+                "could not verify the encrypted history entry {path} in {file}"
+            ))
+        })?;
+        if !encrypted {
             return Err(invalid(format!(
-                "could not verify the encrypted history entry {} in {}",
-                entry.path.display(),
-                declared.display()
+                "history entry {path} in {file} must declare encrypt = true"
             )));
         }
         if let Some(host) = host
             && entry.variant.as_deref() != Some(host)
         {
             return Err(invalid(format!(
-                "history entry {} in {} must be active through variant {host}",
-                entry.path.display(),
-                declared.display()
+                "history entry {path} in {file} must be active through variant {host}"
             )));
         }
         paths.insert(target);

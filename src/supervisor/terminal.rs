@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::pipe::{nonblocking, ready};
 use super::{Observed, observe as observe_child};
 
-const OBSERVER: &str = "__dots_foreground_signal_observer";
+pub(super) const OBSERVER: &str = "__dots_foreground_signal_observer";
 const OBSERVER_ENV: &str = "DOTS_INTERNAL_SIGNAL_OBSERVER";
 const INTERRUPT: u8 = b'I';
 const READY: u8 = b'R';

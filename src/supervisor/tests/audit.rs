@@ -1,6 +1,5 @@
 use super::*;
 use std::cell::RefCell;
-use std::os::unix::fs::PermissionsExt as _;
 
 thread_local! {
     static NATIVE_STARTUP_CHECK: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -13,18 +12,6 @@ pub(in crate::supervisor) fn wait_for_native_startup_check() {
             "native payload never reached its startup tty check"
         );
     }
-}
-
-fn pin_observer(ctx: &crate::Ctx, path: &Path, payload: &str) {
-    let bin = tempfile::tempdir_in(path).unwrap();
-    let program = bin.path().join("dots");
-    fs::write(
-        &program,
-        format!("#!/bin/sh\nPATH=/usr/bin:/bin\n{payload}\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-    ctx.root.child_bin.set(Ok(bin)).unwrap();
 }
 
 #[test]

@@ -440,6 +440,7 @@ fn unchanged_replay_lists_renamed_deleted_added_and_binary_paths() {
 fn unchanged_clean_sync_is_one_line() {
     let output = ReceiptWorld::new().sync();
     assert_eq!(output.trim().lines().count(), 1, "{output:?}");
+    excluded(&output, &["work deferred", "--last"]);
 }
 
 #[test]
@@ -461,9 +462,35 @@ fn unchanged_sync_limits_each_group_to_five_paths() {
             .count();
         assert_eq!(shown, 5, "{output}");
     }
-    let replay = f.last();
+    let replay = succeeded(
+        f.dots(&f.root, &["--plain", "sync", "--last"])
+            .output()
+            .unwrap(),
+    );
     present(&replay, &["local-5", "received-5"]);
     excluded(&replay, &["local fixture body", "incoming fixture body"]);
+    if !oracle() {
+        let hint = "dots --plain sync --last";
+        assert_eq!(output.matches(hint).count(), 1, "{output}");
+        excluded(&replay, &[hint, "… and "]);
+        excluded(&output, &["work deferred"]);
+
+        // Leave the prior receipt readable again after this failed save.
+        let dir = f.world.home().join(".local/state/dots/receipts");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        for i in 0..6 {
+            f.write(&f.root, &format!("later-{i}"), "later edit\n");
+        }
+        let failed = f.dots(&f.root, &["sync", "--strict"]).output().unwrap();
+        assert!(failed.status.success(), "{failed:?}");
+        let warning = String::from_utf8_lossy(&failed.stderr);
+        present(&warning, &["could not save"]);
+        let live = String::from_utf8(failed.stdout).unwrap();
+        present(&live, &["… and 1 more"]);
+        excluded(&live, &["--last"]);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(f.last(), replay);
+    }
 }
 
 #[test]

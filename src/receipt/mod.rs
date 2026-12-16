@@ -125,7 +125,10 @@ impl ChangeGroup {
 pub fn emit(ctx: &Ctx, receipt: &Receipt, display: Display) -> Result<(), Fail> {
     let root = ctx.root.path();
     let saved = store::save(&ctx.env, root, receipt);
-    let mut output = metadata(receipt, false);
+    let view = View::Live {
+        saved: saved.is_ok(),
+    };
+    let mut output = metadata(receipt, view);
     let screened =
         if patch_eligible(ctx, display) && matches!(receipt.stage_outcome, Outcome::Completed) {
             let screened = patch::render(
@@ -157,7 +160,7 @@ pub(crate) fn startup_failure(error: &Fail) {
         diagnostic: format!("Could not start sync: {error}"),
         next_action: "Run from an existing directory with DOTS_ROOT set to the configuration checkout, then rerun dots sync.".into(),
     });
-    write_stdout(&metadata(&receipt, false));
+    write_stdout(&metadata(&receipt, View::Live { saved: false }));
     warn_save_failure();
 }
 
@@ -189,7 +192,7 @@ pub fn last(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
             return Ok(0);
         }
     };
-    let metadata = metadata(&receipt, true);
+    let metadata = metadata(&receipt, View::Replay);
     let mut screened = None;
     if patch_eligible(ctx, Display::Standalone) {
         let (mut output, truncated) = pager_metadata(&metadata);
@@ -324,10 +327,16 @@ fn path_label(path: &Path) -> String {
     }
 }
 
-fn metadata(receipt: &Receipt, replay: bool) -> String {
+enum View {
+    Live { saved: bool },
+    Replay,
+}
+
+fn metadata(receipt: &Receipt, view: View) -> String {
     use std::fmt::Write as _;
 
     let mut text = String::new();
+    let replay = matches!(view, View::Replay);
     if replay {
         text.push_str("Latest sync\n");
     }
@@ -335,7 +344,6 @@ fn metadata(receipt: &Receipt, replay: bool) -> String {
         let _ = writeln!(text, "{}", printable(&issue.diagnostic));
         let _ = writeln!(text, "  {}", printable(&issue.next_action));
     }
-    let outcome = printable(&receipt.outcome);
     text.push_str("dots sync: ");
     if !receipt.local_only {
         let saved = receipt
@@ -349,7 +357,11 @@ fn metadata(receipt: &Receipt, replay: bool) -> String {
             receipt.kept, receipt.pulled_dev, receipt.pulled_main
         );
     }
-    let _ = writeln!(text, "{outcome}");
+    text.push_str(&printable(&receipt.outcome));
+    if !receipt.shared.is_empty() && matches!(receipt.stage_outcome, Outcome::Deferred) {
+        text.push_str(" · work deferred");
+    }
+    text.push('\n');
     for path in &receipt.recovery_files {
         let _ = writeln!(text, "Recovery copy at {}", path_label(path));
     }
@@ -362,6 +374,7 @@ fn metadata(receipt: &Receipt, replay: bool) -> String {
             let _ = writeln!(text, "  {}", path_label(path));
         }
     }
+    let mut truncated = false;
     for (label, groups) in receipt.groups() {
         let paths = groups.iter().flat_map(|group| &group.paths);
         let count = paths.clone().count();
@@ -374,8 +387,12 @@ fn metadata(receipt: &Receipt, replay: bool) -> String {
             let _ = writeln!(text, "  {}", path_label(path));
         }
         if count > limit {
+            truncated = true;
             let _ = writeln!(text, "  … and {} more", count - limit);
         }
+    }
+    if truncated && matches!(view, View::Live { saved: true }) {
+        text.push_str("Show all paths: dots --plain sync --last\n");
     }
     text
 }

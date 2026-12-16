@@ -182,6 +182,7 @@ Sync never force-pushes, skips validation or writes conflict markers into live f
 Every finished shared sync, including the one inside `dots up`, prints a receipt and records it privately for replay.
 Its single summary line counts local work, incoming changes and the push.
 Issues, each with its next action, are printed above that line.
+If the push succeeded but some work still needs attention, the summary says `pushed dev · work deferred`.
 Below it come any recovery copies and automatically resolved conflicts.
 For each confirmed merge with conflicts, the receipt names the published side that won, the revision just before that merge and the affected paths.
 If both sides won successive conflicts, the first revision holds your local work and the second holds the result of merging `dev`.
@@ -199,25 +200,26 @@ Live output shows up to five paths in each of the following groups.
 - **Updated in this checkout**: files that reached the configuration checkout; a later failure to deploy a dotfile is reported separately.
 - **Finished pending checkout**: an interrupted update this run finished.
 
+If any group has more than five paths and the receipt was saved, sync prints one command to list them all, `dots --plain sync --last`.
+
 Another machine can publish this run's saved commit to `origin` before this run pushes it.
 A path then leaves **Saved locally**, and the summary counts it as already shared, only when both that machine's tip and the tip the remote finally confirmed still hold exactly the version this run saved.
 A path the other machine has since reverted stays under **Saved locally**, even though the history contains this run's commit.
 `dots sync --last` replays the receipt with the same accounting.
 
-For example, this receipt followed an edit to `config.toml` next to a new file holding a secret.
-It comes from a pre-release `dots` built from `rust` at `9a35df0`, run in a disposable home directory with a local bare `origin`:
+In this example, sync shared `unrelated` but left the incoming change to `collision` for you to review.
 
 ```text
-NOT SHARED: gitleaks flagged a local file; it stays on disk: "leak.toml:2" (generic-api-key)
-  Remove or rotate the secret before sharing this path.
-dots sync: saved 1 locally · kept 1 files on disk · pulled dev +0, main +0 · pushed dev
+Kept checkout because this incoming path is obstructed or edited: "collision"
+  Review the checkout and rerun dots sync.
+dots sync: saved 1 locally · kept 0 files on disk · pulled dev +1, main +0 · pushed dev · work deferred
 Shared on dev
-  config.toml
+  unrelated
 Saved locally
-  config.toml
+  unrelated
 ```
 
-`dots sync --last` printed the same receipt under a `Latest sync` heading.
+`dots sync --last` prints the same receipt under a `Latest sync` heading.
 
 When stdin and stdout are terminals, a standalone sync without `--plain` may show complete small text diffs for up to two paths and twelve displayed lines.
 A patch appears only when gitleaks returns a clean JSON report for both file versions and for the displayed text; screening has three seconds.

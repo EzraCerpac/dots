@@ -13,8 +13,8 @@ use toml_edit::{Document, DocumentMut, Item, Key, Table};
 use crate::{Env, config, process::Mise, run::Run};
 
 use super::dotfiles::ApplyPlan;
-use super::git::{Git, Tree, checked, invalid, local};
-use super::guard::{Dir, Image, private_dir, write_private};
+use super::git::{Entry, Git, Tree, checked, invalid, local, oid, split};
+use super::guard::{Dir, Image, private_dir, write_scratch};
 use super::snapshot::Scratch;
 
 #[derive(Debug)]
@@ -177,7 +177,7 @@ pub(super) fn validate(
         } else {
             ignored.push(path.clone());
         }
-        write_private(&destination, image)?;
+        write_scratch(&destination, image)?;
     }
     protect_future_hosts(&root)?;
     let preview_git = scratch.live.at(&root);
@@ -200,7 +200,7 @@ pub(super) fn validate(
     for row in &retired {
         let path = root.join(&row.path);
         fs::remove_file(&path)?;
-        write_private(&path, &row.after)?;
+        write_scratch(&path, &row.after)?;
     }
     if !matches!(fs::symlink_metadata(root.join("config.toml")), Ok(md) if md.is_file()) {
         return Err(invalid("merged configuration has no config.toml"));
@@ -339,20 +339,25 @@ fn materialize(
     root: &Path,
 ) -> io::Result<BTreeMap<PathBuf, DocumentMut>> {
     let mut documents = BTreeMap::new();
-    for (path, entry) in tree {
+    let mut files = tree.iter().peekable();
+    while let Some((path, entry)) = files.next() {
         if local(path) {
             return Err(invalid("configuration tracks a machine-local file"));
         }
-        let destination = scratch_destination(root, path)?;
-        let image = if checkout_config(path) {
-            Image::checkout(&scratch.git, revision, path, Some(entry))?
-        } else {
-            Image::from_git(&scratch.git, Some(entry))?
-        };
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+        if !checkout_config(path) {
+            // Keep filtered checkouts in tree order and cap even an all-empty batch.
+            let mut raw = vec![(path, entry)];
+            while raw.len() < 1024
+                && let Some(file) = files.next_if(|(p, _)| !local(p) && !checkout_config(p))
+            {
+                raw.push(file);
+            }
+            materialize_raw(scratch, &raw, root)?;
+            continue;
         }
-        write_private(&destination, &image)?;
+        let destination = scratch_destination(root, path)?;
+        let image = Image::checkout(&scratch.git, revision, path, Some(entry))?;
+        write_preview(&destination, &image)?;
         if is_mise_config(path) {
             let Image::Regular { bytes, .. } = image else {
                 return Err(invalid("configuration file is not a regular file"));
@@ -361,6 +366,117 @@ fn materialize(
         }
     }
     Ok(documents)
+}
+
+fn write_preview(destination: &Path, image: &Image) -> io::Result<()> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_scratch(destination, image)
+}
+
+fn materialize_raw(
+    scratch: &Scratch<'_>,
+    files: &[(&PathBuf, &Entry)],
+    root: &Path,
+) -> io::Result<()> {
+    let single = |(path, entry): (&PathBuf, &Entry)| {
+        oid(entry.oid.as_bytes())?;
+        let destination = scratch_destination(root, path)?;
+        write_preview(&destination, &Image::from_git(&scratch.git, Some(entry))?)
+    };
+    if let [file] = files {
+        return single(*file);
+    }
+    let cat = |option: &str, files: &[(&PathBuf, &Entry)]| {
+        let mut input = tempfile::tempfile_in(scratch.dir.path())?;
+        for (_, entry) in files {
+            writeln!(input, "{}", oid(entry.oid.as_bytes())?)?;
+        }
+        input.rewind()?;
+        checked(
+            scratch
+                .git
+                .output_with_stdin(["cat-file", option], input.into())?,
+        )
+    };
+
+    // Supervised probes capture stdout. A singleton (including an oversized
+    // file) can move that buffer directly into the image without a second copy.
+    let checks = cat("--batch-check", files)?;
+    let mut headers = checks.as_slice();
+    let mut sizes = Vec::new();
+    for (_, entry) in files {
+        sizes.push(blob_header(&mut headers, &entry.oid)?);
+    }
+    if !headers.is_empty() {
+        return Err(invalid("unexpected Git blob metadata"));
+    }
+    let mut start = 0;
+    while start < files.len() {
+        let end = start + batch_len(&sizes[start..]);
+        let batch = &files[start..end];
+        let lengths = &sizes[start..end];
+        start = end;
+        if let [file] = batch {
+            single(*file)?;
+            continue;
+        }
+        let output = cat("--batch", batch)?;
+        let mut data = output.as_slice();
+        for (&(path, entry), &size) in batch.iter().zip(lengths) {
+            scratch.git.check_cancelled()?;
+            let destination = scratch_destination(root, path)?;
+            let bytes = take_blob(&mut data, &entry.oid, size)?;
+            write_preview(&destination, &Image::from_blob(entry, bytes.to_vec())?)?;
+        }
+        if !data.is_empty() {
+            return Err(invalid("unexpected Git blob data"));
+        }
+    }
+    Ok(())
+}
+
+fn batch_len(sizes: &[usize]) -> usize {
+    let mut bytes = 0usize;
+    for (index, &size) in sizes.iter().enumerate() {
+        if bytes.saturating_add(size) > 8 * 1024 * 1024 {
+            return index.max(1);
+        }
+        bytes += size;
+    }
+    sizes.len()
+}
+
+fn blob_header(data: &mut &[u8], id: &str) -> io::Result<usize> {
+    let (header, rest) = split(data, b'\n')?;
+    let (actual, fields) = split(header, b' ')?;
+    let (kind, size) = split(fields, b' ')?;
+    if actual != id.as_bytes()
+        || kind != b"blob"
+        || !size.iter().all(u8::is_ascii_digit)
+        || (size.len() > 1 && size[0] == b'0')
+    {
+        return Err(invalid("unexpected Git blob header"));
+    }
+    *data = rest;
+    std::str::from_utf8(size)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| invalid("invalid Git blob size"))
+}
+
+fn take_blob<'a>(data: &mut &'a [u8], id: &str, size: usize) -> io::Result<&'a [u8]> {
+    if blob_header(data, id)? != size {
+        return Err(invalid("Git blob size changed"));
+    }
+    let (bytes, rest) = data
+        .split_at_checked(size)
+        .ok_or_else(|| invalid("truncated Git blob"))?;
+    *data = rest
+        .strip_prefix(b"\n")
+        .ok_or_else(|| invalid("invalid Git blob terminator"))?;
+    Ok(bytes)
 }
 
 fn scratch_destination(root: &Path, path: &Path) -> io::Result<PathBuf> {
@@ -399,14 +515,14 @@ fn materialize_sources(
     for (path, entry) in tree {
         if checkout_config(path)
             || !matches!(entry.mode.as_str(), "100644" | "100755")
-            || !sources.iter().any(|source| path.starts_with(source))
+            || !path.ancestors().any(|parent| sources.contains(parent))
         {
             continue;
         }
         let destination = scratch_destination(root, path)?;
         let image = Image::checkout(&scratch.git, revision, path, Some(entry))?;
         fs::remove_file(&destination)?;
-        write_private(&destination, &image)?;
+        write_scratch(&destination, &image)?;
     }
     Ok(())
 }
@@ -864,6 +980,102 @@ fn whole_line(original: &str, span: Range<usize>) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::tests::{fixture_commit, git_fixture};
+
+    #[test]
+    fn raw_batch_stops_at_the_byte_budget_and_isolates_oversized_blobs() {
+        let limit = 8 * 1024 * 1024;
+        assert_eq!(batch_len(&[1, limit - 1, 0, 1]), 3);
+        assert_eq!(batch_len(&[0, limit + 1]), 1);
+        assert_eq!(batch_len(&[limit + 1, 0]), 1);
+        assert_eq!(batch_len(&[1, usize::MAX]), 1);
+    }
+
+    #[test]
+    fn raw_batch_rejects_bad_headers_sizes_and_framing() {
+        let id = "a".repeat(40);
+        for reply in [
+            " missing\n",
+            " tree 1\nx\n",
+            " blob +1\nx\n",
+            " blob 01\nx\n",
+            " blob 18446744073709551616\n",
+            " blob 1 extra\nx\n",
+            " blob 1",
+            " blob 1\n",
+            " blob 1\nx",
+            " blob 1\nx\0",
+            " blob 2\nxy\n",
+        ] {
+            let data = format!("{id}{reply}");
+            assert!(
+                take_blob(&mut data.as_bytes(), &id, 1).is_err(),
+                "{reply:?}"
+            );
+        }
+        let data = format!("{id} blob 1\nx\n");
+        for wrong in [&id[..39], &"b".repeat(40)] {
+            assert!(take_blob(&mut data.as_bytes(), wrong, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn raw_batch_preserves_binary_files_modes_links_and_config_filters() -> io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (_world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        let root = git.root();
+        fs::create_dir(root.join("conf.d"))?;
+        fs::write(root.join(".gitattributes"), "*.toml text eol=crlf\n")?;
+        for path in ["conf.d/settings.toml", "ordinary.toml"] {
+            fs::write(root.join(path), "# text\n")?;
+        }
+        let bytes = b"\xff\0\nblob 7\n\n";
+        fs::write(root.join("binary\nfile"), bytes)?;
+        fs::write(root.join("empty"), [])?;
+        fs::write(root.join("executable"), bytes)?;
+        fs::set_permissions(root.join("executable"), fs::Permissions::from_mode(0o755))?;
+        symlink("binary\nfile", root.join("link"))?;
+        git.get(["add", "."])?;
+        let rev = fixture_commit(&git, "mixed preview");
+        let scratch = Scratch::new(&git, &root.join(".git"))?;
+        let tree = git.tree(&rev)?;
+        let preview = private_dir(scratch.dir.path(), "preview-")?;
+        let dest = preview.path();
+        materialize(&scratch, &rev, &tree, dest)?;
+        for (path, mode) in [("binary\nfile", 0o644), ("executable", 0o755)] {
+            assert_eq!(fs::read(dest.join(path))?, bytes);
+            assert_eq!(
+                fs::metadata(dest.join(path))?.permissions().mode() & 0o777,
+                mode
+            );
+        }
+        assert!(fs::read(dest.join("empty"))?.is_empty());
+        assert_eq!(fs::read_link(dest.join("link"))?, Path::new("binary\nfile"));
+        assert_eq!(fs::read(dest.join("conf.d/settings.toml"))?, b"# text\r\n");
+        assert_eq!(fs::read(dest.join("ordinary.toml"))?, b"# text\n");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_batch_rejects_missing_objects_and_non_blobs() -> io::Result<()> {
+        let (_world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        let rev = fixture_commit(&git, "non-blob");
+        let scratch = Scratch::new(&git, &git.root().join(".git"))?;
+        for oid in ["a".repeat(40), rev.clone(), rev[..8].to_owned()] {
+            let entry = Entry {
+                mode: "100644".into(),
+                oid,
+            };
+            let mut tree = Tree::from([("missing".into(), entry.clone())]);
+            assert!(materialize(&scratch, &rev, &tree, scratch.dir.path()).is_err());
+            tree.insert("second".into(), entry);
+            assert!(materialize(&scratch, &rev, &tree, scratch.dir.path()).is_err());
+            assert!(!scratch.dir.path().join("missing").exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn protects_future_host_selectors_even_with_a_specific_negation() {

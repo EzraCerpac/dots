@@ -429,7 +429,9 @@ impl Copies {
                     Current(CopyState),
                     Previous(BTreeMap<PathBuf, KnownCopy>),
                 }
-                let state = match serde_json::from_reader(file).map_err(io::Error::other)? {
+                let state = match serde_json::from_reader(io::BufReader::new(file))
+                    .map_err(io::Error::other)?
+                {
                     OnDisk::Current(state) => state,
                     OnDisk::Previous(known) => CopyState {
                         known,
@@ -448,7 +450,7 @@ impl Copies {
 
     pub fn persist(&self, dir: &Path) -> io::Result<()> {
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut tmp, &self.state).map_err(io::Error::other)?;
+        crate::report::write_json(tmp.as_file_mut(), &self.state)?;
         tmp.as_file().sync_all()?;
         tmp.persist(dir.join(STATE))?;
         File::open(dir)?.sync_all()
@@ -1698,7 +1700,8 @@ pub(super) fn recover(git_dir: &Path, receipt: &mut Receipt) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let plan: WritePlan = serde_json::from_reader(stream).map_err(io::Error::other)?;
+    let plan: WritePlan =
+        serde_json::from_reader(io::BufReader::new(stream)).map_err(io::Error::other)?;
     complete_write(git_dir, &plan, receipt, true)
 }
 

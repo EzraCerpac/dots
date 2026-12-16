@@ -117,14 +117,7 @@ impl<'a> Scratch<'a> {
             )?)?;
         }
         self.live.ensure_dense_index()?;
-        let tree = self.git.id(["write-tree"])?;
-        let before = self.git.id(["rev-parse", &format!("{base}^{{tree}}")])?;
-        if tree == before {
-            Ok(base.into())
-        } else {
-            self.git
-                .commit(&tree, &[base], "Save local configuration edits")
-        }
+        self.commit_changes(base)
     }
 
     pub fn omit(
@@ -145,6 +138,10 @@ impl<'a> Scratch<'a> {
             index_row(&mut index_info, path, Some(entry), base.len());
         }
         self.git.update_index(&index_info)?;
+        self.commit_changes(base)
+    }
+
+    fn commit_changes(&self, base: &str) -> io::Result<String> {
         let tree = self.git.id(["write-tree"])?;
         if tree == self.git.id(["rev-parse", &format!("{base}^{{tree}}")])? {
             Ok(base.into())
@@ -466,7 +463,7 @@ fn read_findings(
         #[serde(rename = "RuleID")]
         rule: Option<serde_json::Value>,
     }
-    let findings = serde_json::from_reader::<_, Option<Vec<Finding>>>(report)
+    let findings = serde_json::from_reader::<_, Option<Vec<Finding>>>(io::BufReader::new(report))
         .map_err(|_| ScanError::Failed)?
         .unwrap_or_default();
     let mut paths = BTreeMap::new();
@@ -499,20 +496,26 @@ fn read_findings(
 }
 
 pub(super) fn overlaps(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
-    paths
-        .iter()
-        .any(|other| path.starts_with(other) || other.starts_with(path))
+    use std::ops::Bound::{Excluded, Unbounded};
+    path.ancestors().any(|parent| paths.contains(parent))
+        || paths
+            .range::<Path, _>((Excluded(path), Unbounded))
+            .next()
+            .is_some_and(|other| other.starts_with(path))
 }
 
 pub(super) fn changed(before: &Tree, after: &Tree) -> Vec<PathBuf> {
-    before
-        .keys()
-        .chain(after.keys())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|path| before.get(*path) != after.get(*path))
+    if std::ptr::eq(before, after) || before == after {
+        return Vec::new();
+    }
+    let mut paths: Vec<_> = before
+        .iter()
+        .filter_map(|(path, entry)| (after.get(path) != Some(entry)).then_some(path))
+        .chain(after.keys().filter(|path| !before.contains_key(*path)))
         .cloned()
-        .collect()
+        .collect();
+    paths.sort_unstable();
+    paths
 }
 
 pub(super) fn machine_local_in_history(

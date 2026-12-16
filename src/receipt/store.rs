@@ -58,7 +58,7 @@ pub(super) fn save(env: &Env, root: &Path, receipt: &Receipt) -> io::Result<()> 
     let mut pending = tempfile::Builder::new()
         .prefix(".pending-")
         .tempfile_in(path.parent().expect("receipt path includes its directory"))?;
-    serde_json::to_writer(
+    crate::report::write_json(
         pending.as_file_mut(),
         &Stored {
             version: VERSION,

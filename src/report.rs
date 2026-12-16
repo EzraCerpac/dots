@@ -252,7 +252,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     Ok(serde_json::from_reader(BufReader::new(file))?)
 }
 
-fn write_json(file: &mut File, data: &(impl Serialize + ?Sized)) -> io::Result<()> {
+pub(crate) fn write_json(file: &mut File, data: &(impl Serialize + ?Sized)) -> io::Result<()> {
     let mut buffer = BufWriter::new(file);
     serde_json::to_writer(&mut buffer, data)?;
     buffer.flush()

@@ -566,20 +566,15 @@ fn synchronize(
     )?;
     let mut copies =
         dotfiles::Copies::load(&shared.dir).or_note("Could not read guarded copy state", RERUN)?;
-    if let Some(previous) = checkout::previous_index_base(
-        &git,
-        snapshot.bytes(),
-        &scratch.dir.path().join("reflog.index"),
-        &before,
-    )
-    .or_note(
-        "Could not verify the index against the current dev ref",
-        GIT,
-    )? {
-        let old = git
-            .tree(&previous)
-            .or_note("Could not verify the preceding dev tree", GIT)?;
-        let blocked = checkout::preflight(&git, &previous, &old, &base)
+    let user_index = scratch.dir.path().join("user.index");
+    const INDEX: &str = "Could not verify the index against the current dev ref";
+    let mut staged =
+        checkout::index_tree(&git, snapshot.bytes(), &user_index).or_note(INDEX, GIT)?;
+    if let Some(previous) =
+        checkout::previous_index_base(&git, &before, &base, &staged).or_note(INDEX, GIT)?
+    {
+        // A previous base is returned only when its tree matches the index exactly.
+        let blocked = checkout::preflight(&git, &previous, &staged, &base)
             .or_note("Could not reconcile a ref-only update of dev", GIT)?;
         if !blocked.is_empty() {
             for checkout::Blocked(path) in blocked {
@@ -610,6 +605,8 @@ fn synchronize(
             Some(before.clone()),
             installed.paths,
         ));
+        staged = checkout::index_tree(&git, snapshot.bytes(), &user_index)
+            .or_note("Could not verify the staged local edits", GIT)?;
     }
     copies
         .capture(run, &git, &shared.dir, &before, &base, receipt)
@@ -636,7 +633,7 @@ fn synchronize(
     })?;
     let candidate_tree = scratch
         .git
-        .tree(&unscanned)
+        .tree_reusing(&unscanned, &before, &base)
         .or_note("Could not verify the local snapshot", GIT)?;
     let local_paths = changed(&base, &candidate_tree);
     receipt.kept = local_paths.len();
@@ -656,27 +653,24 @@ fn synchronize(
                 return Err(scan_note(error));
             }
         };
-    if !checkout::preserves_staged(
-        &scratch.git,
-        &scratch.dir.path().join("user.index"),
-        &index,
-        &before,
-        &approved,
-        &rejected,
-    )
-    .or_note("Could not verify the staged local edits", GIT)?
-    {
+    let (local_tree, saved_paths) = if approved == unscanned {
+        (candidate_tree, local_paths)
+    } else {
+        let tree = scratch
+            .git
+            .tree_reusing(&approved, &before, &base)
+            .or_note("Could not verify clean local changes", GIT)?;
+        let paths = changed(&base, &tree);
+        (tree, paths)
+    };
+    if !checkout::preserves_staged(&base, &staged, &local_tree, &rejected) {
         return Err(Note::new(
             "A path has different staged and unstaged edits",
             "Save or reconcile the two versions with Git, then rerun dots sync.",
         ));
     }
-    let local_tree = scratch
-        .git
-        .tree(&approved)
-        .or_note("Could not verify clean local changes", GIT)?;
-    let saved_paths = changed(&base, &local_tree);
-    receipt.kept = local_paths.len().saturating_sub(saved_paths.len());
+    drop(staged);
+    receipt.kept = receipt.kept.saturating_sub(saved_paths.len());
     if approved != before {
         active(run)?;
         dense_index(&git)?;
@@ -765,7 +759,7 @@ fn synchronize(
         }
         let merged_tree = scratch
             .git
-            .tree(&merged)
+            .tree_reusing(&merged, &approved, &local_tree)
             .or_note("Could not verify the merged tree", GIT)?;
         let mut validated = validation::validate(run, &scratch, &merged, &merged_tree, &local_tree)
             .map_err(validation_note)?;
@@ -783,11 +777,9 @@ fn synchronize(
         let blocked = checkout::preflight(&scratch.git, &approved, &local_tree, &merged_tree)
             .or_note("Could not verify incoming checkout paths", RERUN)?;
         let published_tree = match heads.dev() {
-            Some(head) if head == merged => Cow::Borrowed(&merged_tree),
-            Some(head) => Cow::Owned(
-                git.tree(head)
-                    .or_note("Could not verify the published dev tree", GIT)?,
-            ),
+            Some(head) => git
+                .tree_reusing(head, &merged, &merged_tree)
+                .or_note("Could not verify the published dev tree", GIT)?,
             None => Cow::Owned(git::Tree::new()),
         };
         let sharing = (heads.dev() != Some(merged.as_str())).then(|| {
@@ -1075,7 +1067,8 @@ fn scan_note(error: ScanError) -> Note {
 
 fn incoming(receipt: &mut Receipt, git: &Git<'_>, heads: &RemoteHeads, before: &str) {
     let count = |tip: Option<&str>| {
-        tip.and_then(|tip| git.text(["rev-list", "--count", tip, "--not", before]).ok())
+        tip.filter(|tip| *tip != before)
+            .and_then(|tip| git.text(["rev-list", "--count", tip, "--not", before]).ok())
             .and_then(|value| value.parse().ok())
             .unwrap_or(0)
     };

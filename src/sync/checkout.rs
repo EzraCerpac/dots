@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirEntry, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -146,20 +147,22 @@ impl Drop for SnapshotIndex {
     }
 }
 
+pub(super) fn index_tree(git: &Git<'_>, index: &[u8], temporary: &Path) -> io::Result<Tree> {
+    fs::write(temporary, index)?;
+    let staged = git.indexed(temporary).id(["write-tree"])?;
+    git.tree(&staged)
+}
+
 /// Identify a ref-only move without treating reflog messages as Git actions.
 /// The caller checks the previous tree against the live paths before moving
 /// any of them. When the index could contain real staged changes, stop.
 pub(super) fn previous_index_base(
     git: &Git<'_>,
-    index: &[u8],
-    temporary: &Path,
     head: &str,
+    current: &Tree,
+    index: &Tree,
 ) -> io::Result<Option<String>> {
-    fs::write(temporary, index)?;
-    let staged = git.indexed(temporary).id(["write-tree"])?;
-    let current = git.tree(head)?;
-    let index = git.tree(&staged)?;
-    let staged_paths = changed(&current, &index);
+    let staged_paths = changed(current, index);
     if staged_paths.is_empty() {
         return Ok(None);
     }
@@ -184,7 +187,7 @@ pub(super) fn previous_index_base(
             continue;
         }
         let old = git.tree(&previous)?;
-        if position == 0 && index == old {
+        if position == 0 && index == &old {
             return Ok(Some(previous));
         }
         if staged_paths
@@ -204,27 +207,22 @@ pub(super) fn previous_index_base(
 /// A path being committed must still include its staged version. A rejected
 /// path is not committed, so its index and worktree can remain distinct.
 pub(super) fn preserves_staged(
-    git: &Git<'_>,
-    temporary: &Path,
-    index: &[u8],
-    base: &str,
-    candidate: &str,
+    before: &Tree,
+    staged: &Tree,
+    candidate: &Tree,
     rejected: &BTreeSet<PathBuf>,
-) -> io::Result<bool> {
-    fs::write(temporary, index)?;
-    let staged = git.indexed(temporary).id(["write-tree"])?;
-    let before = git.tree(base)?;
-    let staged = git.tree(&staged)?;
-    let candidate = git.tree(candidate)?;
-    Ok(changed(&before, &staged).iter().all(|path| {
+) -> bool {
+    changed(before, staged).iter().all(|path| {
         staged.get(path) == candidate.get(path)
             || (overlaps(rejected, path) && before.get(path) == candidate.get(path))
-    }))
+    })
 }
 
 fn directory_in(tree: &Tree, path: &Path) -> bool {
-    tree.keys()
-        .any(|leaf| leaf != path && leaf.starts_with(path))
+    // Path ordering groups a directory's descendants immediately after it.
+    tree.range::<Path, _>((Excluded(path), Unbounded))
+        .next()
+        .is_some_and(|(leaf, _)| leaf.starts_with(path))
 }
 
 fn has_leaf_parent(tree: &Tree, path: &Path) -> bool {
@@ -480,7 +478,8 @@ fn apply(
     cancelled: impl Fn() -> bool,
     write_index: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<Installed> {
-    let plan: Plan = serde_json::from_reader(File::open(pending.join("plan.json"))?)?;
+    let file = File::open(pending.join("plan.json"))?;
+    let plan: Plan = serde_json::from_reader(io::BufReader::new(file))?;
     progress.recorded_revisions = Some(Box::new((
         oid(plan.before.as_bytes())?,
         oid(plan.after.as_bytes())?,
@@ -863,6 +862,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tree_queries_distinguish_ancestors_from_neighboring_names() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let paths = BTreeSet::from([
+            PathBuf::from("a/b/leaf"),
+            PathBuf::from("a/b-neighbor"),
+            PathBuf::from("ab"),
+            PathBuf::from(OsString::from_vec(b"raw/\xff".to_vec())),
+        ]);
+        let entry = super::super::git::Entry {
+            mode: "100644".into(),
+            oid: "a".repeat(40),
+        };
+        let tree = paths.iter().map(|p| (p.clone(), entry.clone())).collect();
+        for name in [
+            "a",
+            "a/b",
+            "a/b/leaf",
+            "a/b/leaf/child",
+            "a/b-",
+            "ab",
+            "raw",
+            "ra",
+            "z",
+        ] {
+            let path = Path::new(name);
+            assert_eq!(
+                directory_in(&tree, path),
+                paths.iter().any(|p| p != path && p.starts_with(path)),
+                "{name}"
+            );
+            assert_eq!(
+                overlaps(&paths, path),
+                paths
+                    .iter()
+                    .any(|p| p.starts_with(path) || path.starts_with(p)),
+                "{name}"
+            );
+        }
+    }
+
+    fn probe_index_base(
+        git: &Git<'_>,
+        index: &[u8],
+        temporary: &Path,
+        head: &str,
+    ) -> io::Result<Option<String>> {
+        previous_index_base(
+            git,
+            head,
+            &git.tree(head)?,
+            &index_tree(git, index, temporary)?,
+        )
+    }
+
+    #[test]
     fn named_ref_move_from_another_worktree_reconciles_the_old_index() {
         use crate::sync::tests::{fixture_commit, git_fixture};
         let (fixture, ctx) = git_fixture();
@@ -903,7 +957,7 @@ mod tests {
         let index = index_snapshot(&dir).unwrap();
         let probe = fixture.path().join("probe.index");
         assert_eq!(
-            previous_index_base(&git, &index, &probe, &after).unwrap(),
+            probe_index_base(&git, &index, &probe, &after).unwrap(),
             Some(before.clone())
         );
         assert!(
@@ -952,7 +1006,7 @@ mod tests {
         let dir = git.root().join(".git");
         let index = index_snapshot(&dir).unwrap();
         let probe = fixture.path().join("probe.index");
-        assert!(previous_index_base(&git, &index, &probe, &after).is_err());
+        assert!(probe_index_base(&git, &index, &probe, &after).is_err());
         assert_eq!(index_snapshot(&dir).unwrap(), index);
         assert!(!git.root().join("added").exists());
         assert_eq!(
@@ -1006,7 +1060,7 @@ mod tests {
         );
 
         let probe = fixture.path().join("probe.index");
-        assert!(previous_index_base(&git, &index, &probe, &edited).is_err());
+        assert!(probe_index_base(&git, &index, &probe, &edited).is_err());
         assert_eq!(git.id(["rev-parse", "refs/heads/dev"]).unwrap(), edited);
         assert_eq!(
             git.get(["show", "refs/heads/dev:x"]).unwrap(),
@@ -1034,10 +1088,7 @@ mod tests {
         let dir = git.root().join(".git");
         let index = index_snapshot(&dir).unwrap();
         let probe = fixture.path().join("probe.index");
-        assert_eq!(
-            previous_index_base(&git, &index, &probe, &head).unwrap(),
-            None
-        );
+        assert_eq!(probe_index_base(&git, &index, &probe, &head).unwrap(), None);
         assert!(
             git.text(["status", "--porcelain"])
                 .unwrap()
@@ -1053,7 +1104,7 @@ mod tests {
         // as a ref-only update that added it. Leave its intent to Git.
         git.get(["rm", "added"]).unwrap();
         let index = index_snapshot(&dir).unwrap();
-        assert!(previous_index_base(&git, &index, &probe, &head).is_err());
+        assert!(probe_index_base(&git, &index, &probe, &head).is_err());
         assert!(!git.root().join("added").exists());
         assert_eq!(index_snapshot(&dir).unwrap(), index);
     }

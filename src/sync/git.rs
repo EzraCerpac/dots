@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Seek, Write};
@@ -59,13 +60,18 @@ impl<'a> Git<'a> {
         &self.cwd
     }
 
+    pub fn check_cancelled(&self) -> io::Result<()> {
+        if self.run.is_some_and(Run::cancelled) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
     pub fn command(
         &self,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> io::Result<Command> {
-        if self.run.is_some_and(Run::cancelled) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
+        self.check_cancelled()?;
         // Checkout selection must be independent of the caller's Git overrides.
         // Keep the user's normal Git authentication environment.
         let mut cmd = self
@@ -200,6 +206,20 @@ impl<'a> Git<'a> {
             output = self.output_command(cmd)?;
         }
         oid(checked(output)?.trim_ascii())
+    }
+
+    /// Only resolved object IDs are stable across an external checkout change.
+    pub fn tree_reusing<'t>(
+        &self,
+        revision: &str,
+        known: &str,
+        tree: &'t Tree,
+    ) -> io::Result<Cow<'t, Tree>> {
+        if revision == known {
+            Ok(Cow::Borrowed(tree))
+        } else {
+            self.tree(revision).map(Cow::Owned)
+        }
     }
 
     pub fn tree(&self, revision: &str) -> io::Result<Tree> {

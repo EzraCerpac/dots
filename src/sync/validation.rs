@@ -380,6 +380,14 @@ fn materialize_raw(
     files: &[(&PathBuf, &Entry)],
     root: &Path,
 ) -> io::Result<()> {
+    let single = |(path, entry): (&PathBuf, &Entry)| {
+        oid(entry.oid.as_bytes())?;
+        let destination = scratch_destination(root, path)?;
+        write_preview(&destination, &Image::from_git(&scratch.git, Some(entry))?)
+    };
+    if let [file] = files {
+        return single(*file);
+    }
     let cat = |option: &str, files: &[(&PathBuf, &Entry)]| {
         let mut input = tempfile::tempfile_in(scratch.dir.path())?;
         for (_, entry) in files {
@@ -393,8 +401,8 @@ fn materialize_raw(
         )
     };
 
-    // Supervised probes capture stdout. Size the requests before fetching bodies
-    // so only a single oversized blob can exceed the payload budget.
+    // Supervised probes capture stdout. A singleton (including an oversized
+    // file) can move that buffer directly into the image without a second copy.
     let checks = cat("--batch-check", files)?;
     let mut headers = checks.as_slice();
     let mut sizes = Vec::new();
@@ -407,9 +415,16 @@ fn materialize_raw(
     let mut start = 0;
     while start < files.len() {
         let end = start + batch_len(&sizes[start..]);
-        let output = cat("--batch", &files[start..end])?;
+        let batch = &files[start..end];
+        let lengths = &sizes[start..end];
+        start = end;
+        if let [file] = batch {
+            single(*file)?;
+            continue;
+        }
+        let output = cat("--batch", batch)?;
         let mut data = output.as_slice();
-        for (&(path, entry), &size) in files[start..end].iter().zip(&sizes[start..end]) {
+        for (&(path, entry), &size) in batch.iter().zip(lengths) {
             scratch.git.check_cancelled()?;
             let destination = scratch_destination(root, path)?;
             let bytes = take_blob(&mut data, &entry.oid, size)?;
@@ -418,7 +433,6 @@ fn materialize_raw(
         if !data.is_empty() {
             return Err(invalid("unexpected Git blob data"));
         }
-        start = end;
     }
     Ok(())
 }
@@ -1054,7 +1068,9 @@ mod tests {
                 mode: "100644".into(),
                 oid,
             };
-            let tree = Tree::from([("missing".into(), entry)]);
+            let mut tree = Tree::from([("missing".into(), entry.clone())]);
+            assert!(materialize(&scratch, &rev, &tree, scratch.dir.path()).is_err());
+            tree.insert("second".into(), entry);
             assert!(materialize(&scratch, &rev, &tree, scratch.dir.path()).is_err());
             assert!(!scratch.dir.path().join("missing").exists());
         }

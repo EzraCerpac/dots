@@ -566,15 +566,13 @@ fn synchronize(
     )?;
     let mut copies =
         dotfiles::Copies::load(&shared.dir).or_note("Could not read guarded copy state", RERUN)?;
-    let read_staged = |index: &[u8]| {
-        checkout::index_tree(&git, index, &scratch.dir.path().join("user.index"))
-            .or_note("Could not verify the staged local edits", GIT)
-    };
-    let mut staged = read_staged(snapshot.bytes())?;
-    if let Some(previous) = checkout::previous_index_base(&git, &before, &base, &staged).or_note(
-        "Could not verify the index against the current dev ref",
-        GIT,
-    )? {
+    let user_index = scratch.dir.path().join("user.index");
+    const INDEX: &str = "Could not verify the index against the current dev ref";
+    let mut staged =
+        checkout::index_tree(&git, snapshot.bytes(), &user_index).or_note(INDEX, GIT)?;
+    if let Some(previous) =
+        checkout::previous_index_base(&git, &before, &base, &staged).or_note(INDEX, GIT)?
+    {
         // A previous base is returned only when its tree matches the index exactly.
         let blocked = checkout::preflight(&git, &previous, &staged, &base)
             .or_note("Could not reconcile a ref-only update of dev", GIT)?;
@@ -602,12 +600,13 @@ fn synchronize(
         if snapshot.bytes() != installed.index_after.as_slice() {
             return Err(Note::new("The Git index changed after reconciliation", GIT));
         }
-        staged = read_staged(snapshot.bytes())?;
         receipt.recovered.push(ChangeGroup::new(
             Some(previous),
             Some(before.clone()),
             installed.paths,
         ));
+        staged = checkout::index_tree(&git, snapshot.bytes(), &user_index)
+            .or_note("Could not verify the staged local edits", GIT)?;
     }
     copies
         .capture(run, &git, &shared.dir, &before, &base, receipt)

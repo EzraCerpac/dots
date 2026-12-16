@@ -121,9 +121,8 @@ fn trust_records(state: &Path) -> Result<BTreeMap<OsString, TrustRecord>, Fail> 
                 .rsplit(|byte| *byte == b'-')
                 .next()
                 .ok_or_else(failure)?;
-            if identity.is_empty()
-                || identity.len() > 16
-                || !identity.iter().all(u8::is_ascii_hexdigit)
+            // mise uses either its original short ID or a 64-digit digest.
+            if !matches!(identity.len(), 1..=16 | 64) || !identity.iter().all(u8::is_ascii_hexdigit)
             {
                 return Err(failure());
             }

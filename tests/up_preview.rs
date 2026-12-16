@@ -49,6 +49,7 @@ fn new_up_preview_reports_shared_candidates_without_writing() {
     fs::write(root.join(".gitattributes"), "*.toml filter=trap\n").unwrap();
     git(&world, &["add", "."]);
     git(&world, &["commit", "-m", "fixture"]);
+    git(&world, &["commit", "--allow-empty", "-m", "local"]);
     git(&world, &["config", "filter.trap.clean", "./trap"]);
     git(&world, &["config", "filter.trap.required", "true"]);
     git(&world, &["config", "core.fsmonitor", "./trap"]);
@@ -63,6 +64,7 @@ fn new_up_preview_reports_shared_candidates_without_writing() {
     assert!(preview(&world, &["up", "--dry-run", "--help"]).contains("--dry-run"));
     let output = preview(&world, &["update", "--dry-run", "--mas", "--plain"]);
     for item in [
+        "unpushed count unknown",
         "may share",
         "config.laptop.toml",
         "new-file",
@@ -92,11 +94,21 @@ fn new_up_preview_reports_shared_candidates_without_writing() {
     ] {
         assert!(!world.home().join(path).exists(), "{path}");
     }
+    git(&world, &["update-ref", "refs/remotes/origin/dev", "HEAD^"]);
+    let local = preview(&world, &["up", "--dry-run"]);
+    assert!(
+        local.contains("1 unpushed commit vs cached origin/dev"),
+        "{local}"
+    );
     git(&world, &["branch", "-m", "main"]);
     git(&world, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     let blocked = preview(&world, &["up", "--dry-run"]);
     assert!(blocked.contains("cannot switch main to dev"), "{blocked}");
     assert!(!blocked.contains("may share"), "{blocked}");
+    assert!(
+        blocked.contains("Next: Review local edits and branches"),
+        "{blocked}"
+    );
     assert!(!world.home().join("ran").exists());
 }
 
@@ -108,6 +120,11 @@ fn new_up_preview_local_and_last_are_separate() {
         "[vars]\ndots_profiles='laptop server'\n[dotfiles]\n'~/.retired'={mode='absent'}\n[bootstrap.packages]\n'mas:123'={state='absent'}\n",
     )
     .unwrap();
+    let outside = preview(&world, &["up", "--dry-run"]);
+    assert!(
+        outside.contains("Next: Use a plain Git dev checkout"),
+        "{outside}"
+    );
     git(&world, &["init", "-b", "main"]);
     git(&world, &["add", "."]);
     git(&world, &["commit", "-m", "fixture"]);

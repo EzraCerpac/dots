@@ -57,15 +57,16 @@ fn run_and_record(
     run: &Run<'_>,
     id: StageId,
     mise: &Mise<'_>,
-    before: Option<ToolList>,
+    baseline: &mut Option<ToolList>,
     cmd: Result<std::process::Command, crate::Fail>,
 ) -> Step {
     let result = child(run, id, cmd, Policy::Ordinary);
     if !run.cancelled()
-        && let Some(before) = before
+        && let Some(before) = baseline.take()
         && let Ok(after) = list(run, mise)
     {
         record_changes(run, id, snapshot(&before), snapshot(&after));
+        *baseline = Some(after);
     }
     result.map(|()| Outcome::Completed)
 }
@@ -76,8 +77,9 @@ pub(super) fn update(
     mise: &Mise<'_>,
     direct: Option<&manager::Direct>,
 ) -> (bool, bool) {
+    let mut baseline = None;
     let installed = step(run, "Install declared mise tools", |id| {
-        let before = list(run, mise).ok();
+        baseline = list(run, mise).ok();
         let mut hints = ctx
             .env
             .get("MISE_DISABLE_HINTS")
@@ -101,8 +103,10 @@ pub(super) fn update(
             }
             cmd
         });
-        let result = run_and_record(run, id, mise, before, cmd);
+        let result = run_and_record(run, id, mise, &mut baseline, cmd);
         if shims.is_some() {
+            // Refreshing live shims is an intervening operation.
+            baseline = None;
             let refresh = probe(run, mise_command(run, mise, ["reshim"]));
             let outcome = result?;
             refresh.map_err(|_| issue("mise could not refresh the live tool shims."))?;
@@ -114,12 +118,15 @@ pub(super) fn update(
 
     let upgraded = installed
         && step(run, "Upgrade declared mise tools", |id| {
-            let before = list(run, mise)?;
-            let mut args = upgrade_args(&before);
+            let before = match &baseline {
+                Some(tools) => tools,
+                None => baseline.insert(list(run, mise)?),
+            };
+            let mut args = upgrade_args(before);
             if let Some(direct) = direct {
                 args.extend(["--exclude".to_owned(), direct.tool.clone()]);
             }
-            run_and_record(run, id, mise, Some(before), mise_command(run, mise, &args))
+            run_and_record(run, id, mise, &mut baseline, mise_command(run, mise, &args))
         }) == Some(Outcome::Completed);
     (installed, upgraded)
 }
@@ -253,18 +260,18 @@ fn declared_manager_tool(root: &Path, files: &[u8]) -> bool {
 }
 
 pub(super) fn manager_source(
-    ctx: &Ctx,
     run: &Run<'_>,
-    mise: &Mise<'_>,
     files: &[u8],
+    packages: Option<&super::packages::Update<'_, '_>>,
 ) -> Option<ManagerSource> {
     if run.cancelled() {
         return None;
     }
-    if declared_manager_tool(ctx.root.path(), files) {
+    if declared_manager_tool(run.ctx().root.path(), files) {
         return Some(ManagerSource::Tool);
     }
-    super::packages::declared_dots_formula(run, mise)
+    packages?
+        .declared_dots_formula()
         .map(|(name, missing)| ManagerSource::Formula { name, missing })
 }
 

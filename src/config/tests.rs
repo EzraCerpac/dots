@@ -300,3 +300,46 @@ fn selection_install_checks_again_after_the_other_file_was_committed() {
     assert!(early_edit.install().is_err());
     assert_eq!(fs::read_to_string(early).unwrap(), "# later editor save\n");
 }
+
+#[test]
+fn checkout_batches_marker_paths_and_handles_newlines_in_git_dirs() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+    let (_temp, _, root) = fixture();
+    for name in [".git", "linked\nworktree"] {
+        let git_dir = root.path().join(name);
+        fs::create_dir(&git_dir).unwrap();
+        for marker in ["dots-dev.json", "MERGE_HEAD", "sequencer"] {
+            fs::write(git_dir.join(marker), b"").unwrap();
+        }
+        let mut calls = 0;
+        let shape = super::checkout_shape(root.path(), |args| {
+            let stdout = match args {
+                ["rev-parse", "--git-path", ..] => {
+                    calls += 1;
+                    let (pairs, rest) = args[1..].as_chunks::<2>();
+                    assert!(rest.is_empty());
+                    pairs
+                        .iter()
+                        .map(|[option, marker]| {
+                            assert_eq!(*option, "--git-path");
+                            format!("{name}/{marker}\n")
+                        })
+                        .collect::<String>()
+                        .into_bytes()
+                }
+                ["rev-parse", "--git-common-dir"] => format!("{name}\n").into_bytes(),
+                _ => Vec::new(),
+            };
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout,
+                stderr: vec![],
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, if name.contains('\n') { 9 } else { 1 });
+        assert!(shape.legacy_sync);
+        assert_eq!(shape.operations, ["MERGE_HEAD", "sequencer"]);
+    }
+}

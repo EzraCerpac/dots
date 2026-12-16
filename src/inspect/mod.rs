@@ -48,47 +48,6 @@ fn run_command(run: &Run<'_>, stage: StageId, cmd: Command, label: &str) -> Resu
         .map_err(|error| Fail::new(1, format!("cannot run {label}: {error}")))
 }
 
-fn stage(
-    run: &Run<'_>,
-    label: &str,
-    invocation: &str,
-    action: impl FnOnce(StageId) -> Result<u8, Fail>,
-) -> u8 {
-    if run.cancelled() {
-        return 130;
-    }
-    let id = run.start(label);
-    let (status, diagnostic) = match action(id) {
-        Ok(status) => (status, format!("{label} exited {status}")),
-        Err(error) => {
-            if !run.cancelled() {
-                eprintln!("dots: {error}");
-            }
-            (error.status, error.to_string())
-        }
-    };
-    if status != 0 && !run.cancelled() {
-        run.issue(
-            id,
-            Issue::new(
-                diagnostic,
-                format!("Review the output and rerun {invocation}."),
-            ),
-        );
-    }
-    run.finish(
-        id,
-        if run.cancelled() {
-            Outcome::Cancelled
-        } else if status == 0 {
-            Outcome::Completed
-        } else {
-            Outcome::Failed
-        },
-    );
-    status
-}
-
 fn read_json<T: DeserializeOwned>(
     run: &Run<'_>,
     command: Command,

@@ -11,6 +11,18 @@ pub(crate) struct Source {
     pub issue: Option<run::Issue>,
 }
 
+impl Source {
+    pub(crate) fn unpushed_summary(&self) -> String {
+        match self.ahead {
+            Some(count) => {
+                let unit = if count == 1 { "commit" } else { "commits" };
+                format!("{count} unpushed {unit} vs cached origin/dev")
+            }
+            None => "no cached origin/dev; unpushed count unknown".into(),
+        }
+    }
+}
+
 pub(crate) fn inspect(run: &Run<'_>, expected: Option<RepoSetting>) -> Source {
     inspect_git(&Git::supervised(run), expected)
 }

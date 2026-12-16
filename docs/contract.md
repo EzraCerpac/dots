@@ -284,7 +284,7 @@ dots [--plain | --verbose] COMMAND [ARGS...]
 ```
 
 `--plain` prints brief progress lines.
-`--verbose` shows the children's full output.
+`--verbose` shows the children's full output during updates, the full inventory for `status` and extra details for `reports`.
 Giving both `--plain` and `--verbose` exits 2.
 **Changed from 0.4.0:** `--no-wait` no longer exists; like any unknown option, it exits 2.
 Except for `dots up`, a command neither wraps its output nor waits for the user under these flags, as [Output and reports](#output-and-reports) describes.
@@ -462,7 +462,9 @@ It prints the version and the way `dots` was installed: `homebrew`, `mise` or `c
 ### `dots status`
 
 `dots status` names the host, profile and machine ID, then shows source state and counts by state for agent skill links, packages, tools, dotfiles, history and installer exceptions.
-It shows up to three items needing attention per group with their next actions.
+It shows up to three items needing attention per group, counts the rest and lists each distinct next action once per group.
+Independent inventory checks can run in parallel. The display and saved report keep their usual section order.
+The concise view skips optional program version checks unless startup fails and the program list is needed.
 `dots --verbose status` prints the full inventory, including program versions, the manager version, skill links and each declared item.
 
 Source inspection uses local Git data only.
@@ -477,6 +479,7 @@ Without a configuration, it prints the program list and exits 2.
 With a configuration but no usable mise, it prints the program list, the version and the skill links, and then exits 2.
 Otherwise it exits 1 when a section fails, and 0 when every section succeeded or merely needs attention.
 Neither a missing optional program nor a source diagnostic fails it.
+A saved status report marks groups that need attention even when the checks succeeded and the exit status was 0.
 **New in 0.5:** when a found optional program's version cannot be read, the program list gives it the informational label `version unavailable`.
 The verbose inventory prints each item once under its group with its status, summary and any next action.
 Each of these fields appears as a single line free of control characters.
@@ -492,6 +495,8 @@ It runs `ROOT/tests/run ARGS...` within the configuration's mise environment.
 
 `--dry-run` previews the current selection without running mise, package managers, recipes or hooks.
 It reads local Git state and lists public working tree edits that sync may share, subject to sync checks.
+On a shared `dev` branch it compares commits with the cached `origin/dev` and says when that count is unknown.
+If a local check blocks sync, the preview gives the next action.
 It does not contact the remote, change Git state, checkpoint settings, apply dotfiles, refresh agent links or write a report.
 The preview shows package, tool and dotfile declarations in local configuration files before mise resolves overrides or templates, plus selected installer exceptions and update hooks.
 Incoming changes, installed versions, exact upgrades and script effects remain unknown.
@@ -885,7 +890,9 @@ It never writes plaintext anywhere.
 
 **Changed from 0.4.0:** it prints recent completed reports, newest first, optionally only one command's.
 `plan` and `apply` remain valid filters, so reports saved by those former commands can still be listed.
-Every line gives the command, the time, the outcome, the exit status and where the report is.
+Each entry gives the command, the time, the outcome, the exit status and where the report is.
+`dots --verbose reports [COMMAND]` adds the stage and change counts, any next actions and the saved rerun instruction.
+Issue diagnostics and captured output stay in the individual reports.
 The listing is the same whether it goes to a terminal, a pipe or a redirected file.
 A valid listing exits 0; an invalid command filter or usage exits 2.
 

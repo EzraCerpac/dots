@@ -65,7 +65,7 @@ struct Declared {
 
 impl Scope {
     pub fn read(run: &Run<'_>, mise: &Mise<'_>) -> Result<Self, Fail> {
-        Self::read_with(run, |args| mise.command_active(args))
+        Self::read_with(run, |args| mise.command_in_run(run, args))
     }
 
     /// Use the caller's command preparation when it supervises mise setup
@@ -156,8 +156,15 @@ impl Scope {
         mise: &Mise<'_>,
         include_mas: bool,
     ) -> Result<BTreeMap<String, Manager>, Fail> {
-        let command = self.command(mise, include_mas, ["status", "--json"])?;
-        read_json(run, command, "inspect declared packages")
+        if self.declarations.is_empty() && !self.has_bare {
+            return Ok(BTreeMap::new());
+        }
+        let command = mise.command_in_run(run, ["bootstrap", "packages", "status", "--json"])?;
+        read_json(
+            run,
+            self.scoped(command, include_mas),
+            "inspect declared packages",
+        )
     }
 
     /// Probe a named manager independently. Use grouped status when assigning

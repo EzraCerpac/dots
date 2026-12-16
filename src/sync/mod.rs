@@ -35,7 +35,7 @@ const RERUN: &str = "Review the checkout and rerun dots sync.";
 const CONFIG: &str = "Check config.toml and the selected profile, then rerun dots sync.";
 const REMOTE: &str = "Check origin and dots_source_repo, then rerun dots sync.";
 const GIT: &str = "Check the checkout with git status, then rerun dots sync.";
-const GUIDE: &str = "Use a plain Git dev checkout as described in the dots sync guide.";
+pub(crate) const GUIDE: &str = "Use a plain Git dev checkout as described in the dots sync guide.";
 const NOT_GIT: &str = "Git is unavailable or the configuration is not in a Git repository";
 
 pub struct Shared {

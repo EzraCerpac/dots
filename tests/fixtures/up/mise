@@ -61,6 +61,7 @@ case "${1-}" in
         esac
         ;;
     ls)
+        printf 'tool list\n' >> calls
         if [ -f installed ]; then state=tools-after.json; else state=tools-before.json; fi
         if [ -f "$state" ]; then cat "$state"; else printf '{}\n'; fi
         ;;
@@ -156,6 +157,9 @@ case "${1-}" in
                 shift 2
                 printf 'packages %s\n' "$*" >> calls
                 printf '%s\t%s\n' "$3" "${MISE_SYSTEM_PACKAGES_MANAGERS-}" >> package-scopes
+                if [ "$3" = apt ] && [ -f applied.json ]; then
+                    if [ "$1" = apply ]; then cp applied.json packages.json; else cp upgraded.json packages.json; fi
+                fi
                 if [ -f block-mas-worker ] && [ "$3" = mas ] && [ "$1" = apply ]; then
                     printf '%s\n' "$$" > mas-ready
                     exec /bin/sleep 30

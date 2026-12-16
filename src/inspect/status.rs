@@ -1,90 +1,19 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::thread;
 
 use serde::Deserialize;
 
 use crate::config::{Exceptions, RepoSetting, Vars, selection};
 use crate::config_commands;
-use crate::process::{Cwd, Mise, is_executable, mise_binary};
+use crate::process::{Mise, mise_version};
 use crate::report::Command;
-use crate::run::{Issue, Outcome, Run, Sink};
-use crate::{Ctx, Env, Fail, skill};
+use crate::run::{Issue, Outcome, Run, Sink, StageId};
+use crate::{Ctx, Fail, skill};
 
-use super::{packages, read_json, stage, startup_error};
+use super::{packages, read_json, startup_error};
 
-struct Program {
-    name: &'static str,
-    version_arg: &'static str,
-    used_by: &'static str,
-}
-
-const PROGRAMS: &[Program] = &[
-    Program {
-        name: "mise",
-        version_arg: "--version",
-        used_by: "commands that read the configuration through mise",
-    },
-    Program {
-        name: "git",
-        version_arg: "--version",
-        used_by: "init, sync, up (sync), backup, restore, bootstrap, add FILE",
-    },
-    Program {
-        name: "gitleaks",
-        version_arg: "version",
-        used_by: "sync, up (sharing), sync --last (patches)",
-    },
-    Program {
-        name: "age",
-        version_arg: "--version",
-        used_by: "bundle, bootstrap (bundle), enroll-history, backup, restore",
-    },
-    Program {
-        name: "age-keygen",
-        version_arg: "--version",
-        used_by: "bundle, bootstrap (bundle), enroll-history, backup, restore",
-    },
-    Program {
-        name: "ssh",
-        version_arg: "-V",
-        used_by: "remote",
-    },
-    Program {
-        name: "gh",
-        version_arg: "--version",
-        used_by: "init (remote offer)",
-    },
-    Program {
-        name: "brew",
-        version_arg: "--version",
-        used_by: "brew and brew:/brew-cask: declarations (macOS)",
-    },
-    Program {
-        name: "apt",
-        version_arg: "--version",
-        used_by: "apt: declarations",
-    },
-    Program {
-        name: "dnf",
-        version_arg: "--version",
-        used_by: "dnf: declarations",
-    },
-    Program {
-        name: "pacman",
-        version_arg: "--version",
-        used_by: "pacman: declarations",
-    },
-    Program {
-        name: "apk",
-        version_arg: "--version",
-        used_by: "apk: declarations",
-    },
-    Program {
-        name: "mas",
-        version_arg: "version",
-        used_by: "mas: declarations",
-    },
-];
+mod programs;
 
 pub fn status(mut ctx: Ctx) -> Result<u8, Fail> {
     for (name, value) in [
@@ -96,11 +25,21 @@ pub fn status(mut ctx: Ctx) -> Result<u8, Fail> {
         ctx.env.vars.insert(name.into(), value.into());
     }
     let ctx = &ctx;
-    let run = Run::begin(ctx, Sink::Report(Command::Status));
-    let (programs, mise_version_readable) = probe_programs(ctx, &run);
+    let run = Run::begin(ctx, Sink::Report(Command::Status)).with_rerun("dots status");
+    let programs = run.start("Programs");
+    let version_check = mise_version(&run).map(programs::first_line);
+    let mise_line = version_check.as_ref().ok().and_then(Option::as_deref);
+    let show_programs = |version: Option<&str>| {
+        programs::show(&run, mise_line);
+        if let Some(version) = version {
+            println!("{}", one_line(version));
+            links(ctx, true).show(&run, programs);
+        }
+        run.finish(programs, Outcome::Completed);
+    };
 
     if !ctx.root.path().join("config.toml").is_file() {
-        programs.show(true);
+        show_programs(None);
         let diagnostic = format!(
             "no configuration at {} (config.toml missing)",
             ctx.root.path().display()
@@ -114,7 +53,7 @@ pub fn status(mut ctx: Ctx) -> Result<u8, Fail> {
     let version = match config_commands::version(&ctx.env) {
         Ok(version) => version,
         Err(error) => {
-            programs.show(true);
+            show_programs(None);
             return Ok(startup_error(
                 run,
                 error,
@@ -122,7 +61,130 @@ pub fn status(mut ctx: Ctx) -> Result<u8, Fail> {
             ));
         }
     };
-    let mut links_group = Group::new("Agent skill links");
+    let inventory = || show_programs(Some(&version));
+    if mise_line.is_none() {
+        inventory();
+        let error = version_check
+            .err()
+            .unwrap_or_else(|| Fail::usage("could not run mise --version"));
+        return Ok(startup_error(
+            run,
+            error,
+            "Install a working mise or set DOTS_MISE_BIN, then rerun dots status.",
+        ));
+    }
+    let (vars, selected) = match Vars::read(&ctx.root).and_then(|vars| {
+        selection::read_with_profiles(&ctx.root, &ctx.env, &vars.profiles)
+            .map_err(|error| {
+                Fail::new(error.status, format!("{error}; check [vars] dots_profiles"))
+            })
+            .map(|selected| (vars, selected))
+    }) {
+        Ok(selection) => selection,
+        Err(error) => {
+            inventory();
+            return Ok(startup_error(
+                run,
+                error,
+                "Check dots_profiles and run dots profile --profile PROFILE --machine-id ID, then rerun dots status.",
+            ));
+        }
+    };
+    let mise = match Mise::with_selection_in_run(&run, selected.clone()) {
+        Ok(mise) => mise,
+        Err(error) => {
+            inventory();
+            return Ok(startup_error(
+                run,
+                error,
+                "Check mise and the selected profile, then rerun dots status.",
+            ));
+        }
+    };
+    if run.cancelled() {
+        return Ok(run.end(130));
+    }
+    let profile = selected.profile.as_deref().unwrap_or("not selected");
+    let machine = selected.machine_id.as_deref().unwrap_or("not set");
+    if ctx.flags.verbose {
+        inventory();
+    }
+    let host = programs::probe_line(&run, Path::new("hostname"), &[])
+        .unwrap_or_else(|| machine.to_owned());
+    if run.cancelled() {
+        return Ok(run.end(130));
+    }
+    println!("Host: {}  Profile: {}", one_line(&host), one_line(profile));
+    println!("Machine ID: {}", one_line(machine));
+
+    // Start in report order. Each worker returns data only, leaving terminal
+    // output and issue recording to the caller, even on a partial failure.
+    let source = run.start("Source");
+    let failed = thread::scope(|scope| {
+        let (run, mise) = (&run, &mise);
+        let checks = [
+            ("Packages", packages as Check),
+            ("Tools", tools),
+            ("Dotfiles and history", files),
+        ]
+        .map(|(name, read)| (run.start(name), scope.spawn(move || read(run, mise))));
+        show_source(ctx, run, source, vars.source_repo);
+        if !ctx.flags.verbose && !run.cancelled() {
+            links(ctx, false).show(run, programs);
+            run.finish(programs, Outcome::Completed);
+        }
+        let mut failed = false;
+        for (stage, check) in checks {
+            failed |= finish_section(run, stage, check.join().unwrap());
+        }
+        if !run.cancelled() {
+            let stage = run.start("Installer exceptions");
+            failed |= finish_section(
+                run,
+                stage,
+                exceptions(run, selected.profile.as_deref().unwrap_or_default()),
+            );
+        }
+        failed
+    });
+    if !ctx.flags.verbose && !run.cancelled() {
+        println!("Full inventory: dots --verbose status");
+    }
+    Ok(run.end(u8::from(failed)))
+}
+
+type Check = fn(&Run<'_>, &Mise<'_>) -> Result<Vec<Group>, Fail>;
+
+fn finish_section(run: &Run<'_>, stage: StageId, result: Result<Vec<Group>, Fail>) -> bool {
+    if run.cancelled() {
+        run.finish(stage, Outcome::Cancelled);
+        return false;
+    }
+    let outcome = match result {
+        Ok(groups) => {
+            for group in groups {
+                group.show(run, stage);
+            }
+            Outcome::Completed
+        }
+        Err(error) => {
+            eprintln!("dots: {error}");
+            run.issue(
+                stage,
+                Issue::new(
+                    error.to_string(),
+                    "Review the output and rerun dots status.",
+                ),
+            );
+            Outcome::Failed
+        }
+    };
+    run.finish(stage, outcome);
+    outcome == Outcome::Failed
+}
+
+fn links(ctx: &Ctx, verbose: bool) -> Group {
+    let mut links_group = Group::new("Agent skill links", verbose);
     match skill::status(ctx) {
         skill::Status::Disabled => links_group.empty = "disabled",
         skill::Status::Links(links) if links.is_empty() => {
@@ -149,189 +211,18 @@ pub fn status(mut ctx: Ctx) -> Result<u8, Fail> {
         }
     }
 
-    let inventory = || {
-        programs.show(true);
-        println!("{}", one_line(&version));
-        links_group.show(true);
-    };
-    if !mise_version_readable {
-        let error = mise_binary(&ctx.env)
-            .err()
-            .unwrap_or_else(|| Fail::usage("could not run mise --version"));
-        inventory();
-        return Ok(startup_error(
-            run,
-            error,
-            "Install a working mise or set DOTS_MISE_BIN, then rerun dots status.",
-        ));
-    }
-    let (vars, selected) = match Vars::read(&ctx.root).and_then(|vars| {
-        selection::read(&ctx.root, &ctx.env)
-            .map_err(|error| {
-                Fail::new(error.status, format!("{error}; check [vars] dots_profiles"))
-            })
-            .map(|selected| (vars, selected))
-    }) {
-        Ok(selection) => selection,
-        Err(error) => {
-            inventory();
-            return Ok(startup_error(
-                run,
-                error,
-                "Check dots_profiles and run dots profile --profile PROFILE --machine-id ID, then rerun dots status.",
-            ));
-        }
-    };
-    let mise = match Mise::new(ctx) {
-        Ok(mise) => mise,
-        Err(error) => {
-            inventory();
-            return Ok(startup_error(
-                run,
-                error,
-                "Check mise and the selected profile, then rerun dots status.",
-            ));
-        }
-    };
-    if run.cancelled() {
-        return Ok(run.end(130));
-    }
-    let profile = selected.profile.as_deref().unwrap_or("not selected");
-    let machine = selected.machine_id.as_deref().unwrap_or("not set");
-    let host = probe_line(ctx, &run, Cwd::Caller, Path::new("hostname"), &[])
-        .unwrap_or_else(|| machine.to_owned());
-    if ctx.flags.verbose {
-        inventory();
-    }
-    println!("Host: {}  Profile: {}", one_line(&host), one_line(profile));
-    println!("Machine ID: {}", one_line(machine));
-    show_source(ctx, &run, vars.source_repo);
-    if !ctx.flags.verbose {
-        links_group.show(false);
-    }
-
-    let packages = stage(&run, "Packages", "dots status", |_| {
-        show_packages(&run, &mise)?;
-        Ok(0)
-    });
-    let tools = stage(&run, "Tools", "dots status", |_| {
-        show_tools(&run, &mise)?;
-        Ok(0)
-    });
-    let files = stage(&run, "Dotfiles and history", "dots status", |_| {
-        show_files(&run, &mise)?;
-        Ok(0)
-    });
-    let recipes = stage(&run, "Installer exceptions", "dots status", |_| {
-        show_exceptions(&run, selected.profile.as_deref().unwrap_or_default())?;
-        Ok(0)
-    });
-    let result = if run.cancelled() {
-        130
-    } else {
-        u8::from(
-            [packages, tools, files, recipes]
-                .iter()
-                .any(|status| *status != 0),
-        )
-    };
-    if !ctx.flags.verbose && result != 130 {
-        println!("Full inventory: dots --verbose status");
-    }
-    Ok(run.end(result))
+    links_group
 }
 
-fn probe_programs(ctx: &Ctx, run: &Run<'_>) -> (Group, bool) {
-    let mut group = Group::new("Programs");
-    let stage = run.start("Programs");
-    let mut mise_version_readable = false;
-    for program in PROGRAMS {
-        if run.cancelled() {
-            break;
-        }
-        let path = if program.name == "mise" {
-            mise_binary(&ctx.env).ok()
-        } else if matches!(program.name, "gitleaks" | "age" | "age-keygen") {
-            Some(run.tool(program.name)).filter(|path| path.is_absolute())
-        } else {
-            find_program(&ctx.env, program.name)
-        };
-        let summary = if let Some(path) = path {
-            let version = probe_line(ctx, run, Cwd::Caller, &path, &[program.version_arg]);
-            if program.name == "mise" {
-                mise_version_readable = version.is_some();
-            }
-            format!(
-                "found, {}",
-                version.as_deref().unwrap_or("version unavailable")
-            )
-        } else {
-            "missing".into()
-        };
-        group.add(
-            program.name,
-            &summary,
-            &format!("needed by {}", program.used_by),
-            None,
-        );
-    }
-    run.finish(
-        stage,
-        if run.cancelled() {
-            Outcome::Cancelled
-        } else {
-            Outcome::Completed
-        },
-    );
-    (group, mise_version_readable)
-}
-
-fn find_program(env: &Env, program: &str) -> Option<PathBuf> {
-    let search = env
-        .get("PATH")
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .map(|path| env.cwd().join(path).join(program));
-    let fallback = (cfg!(target_os = "macos") && program == "brew").then_some([
-        PathBuf::from("/opt/homebrew/bin/brew"),
-        PathBuf::from("/usr/local/bin/brew"),
-    ]);
-    search
-        .chain(fallback.into_iter().flatten())
-        .find(|path| is_executable(path))
-}
-
-fn probe_line(
-    ctx: &Ctx,
-    run: &Run<'_>,
-    cwd: Cwd<'_>,
-    program: &Path,
-    args: &[&str],
-) -> Option<String> {
-    let mut command = ctx.command_with_profile(program, cwd, "".as_ref()).ok()?;
-    command.args(args);
-    let output = run.probe(command).ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    [output.stdout, output.stderr].iter().find_map(|bytes| {
-        String::from_utf8_lossy(bytes)
-            .lines()
-            .map(one_line)
-            .find(|line| !line.is_empty())
-    })
-}
-
-fn show_source(ctx: &Ctx, run: &Run<'_>, expected: Option<RepoSetting>) {
+fn show_source(ctx: &Ctx, run: &Run<'_>, stage: StageId, expected: Option<RepoSetting>) {
     if run.cancelled() {
         return;
     }
     if ctx.flags.verbose {
         println!("Source");
     }
-    let stage = run.start("Source");
     let mut source = crate::sync::status::inspect(run, expected);
-    if find_program(&ctx.env, "git").is_none() {
+    if programs::find_program(&ctx.env, "git").is_none() {
         source.issue = Some(Issue::new(
             "Git is missing",
             "Install Git, then rerun dots status.",
@@ -350,11 +241,15 @@ fn show_source(ctx: &Ctx, run: &Run<'_>, expected: Option<RepoSetting>) {
     if source.uncertain {
         details.push("possible edits (Git filters skipped)".into());
     } else if dirty {
-        details.push("uncommitted edits".into());
+        let n = source.edits.len();
+        let unit = if n == 1 { "path" } else { "paths" };
+        details.push(format!("uncommitted edits ({n} {unit})"));
     }
-    if let Some(count) = source.ahead {
-        let unit = if count == 1 { "commit" } else { "commits" };
-        details.push(format!("{count} unpushed {unit} vs cached origin/dev"));
+    if source.branch == "dev" && source.origin.is_some() && source.issue.is_none() {
+        details.push(source.unpushed_summary());
+    }
+    if run.cancelled() {
+        return;
     }
     if let Some(issue) = source.issue {
         details.push(issue.diagnostic.clone());
@@ -373,9 +268,6 @@ fn show_source(ctx: &Ctx, run: &Run<'_>, expected: Option<RepoSetting>) {
     } else if source.branch == "main" {
         Some("Run dots sync to switch to dev.")
     } else if dirty || source.ahead != Some(0) {
-        if source.ahead.is_none() {
-            details.push("no cached origin/dev; unpushed count unknown".into());
-        }
         Some("Run dots sync.")
     } else {
         None
@@ -386,6 +278,9 @@ fn show_source(ctx: &Ctx, run: &Run<'_>, expected: Option<RepoSetting>) {
         &details.join("; "),
         action,
     );
+    if let Some(next) = action {
+        run.issue(stage, Issue::new("Review configuration changes.", next));
+    }
     run.finish(stage, Outcome::Completed);
 }
 
@@ -402,8 +297,8 @@ fn display_origin(origin: &str) -> String {
     address.rsplit('@').next().unwrap_or_default().into()
 }
 
-fn show_packages(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
-    let mut group = Group::new("Packages");
+fn packages(run: &Run<'_>, mise: &Mise<'_>) -> Result<Vec<Group>, Fail> {
+    let mut group = Group::new("Packages", run.ctx().flags.verbose);
     let scope = packages::Scope::read(run, mise)?;
     let state = scope.status(run, mise, false)?;
     for (manager, records) in state {
@@ -427,8 +322,7 @@ fn show_packages(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             );
         }
     }
-    group.show(run.ctx().flags.verbose);
-    Ok(())
+    Ok(vec![group])
 }
 
 #[derive(Deserialize)]
@@ -444,9 +338,9 @@ fn active() -> bool {
     true
 }
 
-fn show_tools(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
-    let mut group = Group::new("Tools");
-    let command = mise.command_active(["ls", "--current", "--json"])?;
+fn tools(run: &Run<'_>, mise: &Mise<'_>) -> Result<Vec<Group>, Fail> {
+    let mut group = Group::new("Tools", run.ctx().flags.verbose);
+    let command = mise.command_in_run(run, ["ls", "--current", "--json"])?;
     let tools: BTreeMap<String, Vec<Tool>> = read_json(run, command, "inspect declared tools")?;
     let mut active = BTreeMap::new();
     for (name, records) in tools {
@@ -475,8 +369,7 @@ fn show_tools(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             action_for(state, "Install the selected tools with dots up."),
         );
     }
-    group.show(run.ctx().flags.verbose);
-    Ok(())
+    Ok(vec![group])
 }
 
 #[derive(Deserialize)]
@@ -513,9 +406,9 @@ struct HistorySync {
     validation_error: Option<serde::de::IgnoredAny>,
 }
 
-fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
-    let mut group = Group::new("Dotfiles");
-    let command = mise.command_active(["bootstrap", "dotfiles", "status", "--json"])?;
+fn files(run: &Run<'_>, mise: &Mise<'_>) -> Result<Vec<Group>, Fail> {
+    let mut group = Group::new("Dotfiles", run.ctx().flags.verbose);
+    let command = mise.command_in_run(run, ["bootstrap", "dotfiles", "status", "--json"])?;
     let data: Files = read_json(run, command, "inspect dotfiles and history")?;
     let mut files = BTreeMap::new();
     for file in data
@@ -540,12 +433,11 @@ fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
         );
     }
 
-    group.show(run.ctx().flags.verbose);
-    let mut group = Group::new("History");
+    let files = group;
+    let mut group = Group::new("History", run.ctx().flags.verbose);
     let Some(history) = data.history else {
         group.empty = "unavailable";
-        group.show(run.ctx().flags.verbose);
-        return Ok(());
+        return Ok(vec![files, group]);
     };
     let (state, summary) = if history.unavailable.is_some() {
         ("attention", "unavailable")
@@ -601,12 +493,11 @@ fn show_files(run: &Run<'_>, mise: &Mise<'_>) -> Result<(), Fail> {
             ),
         );
     }
-    group.show(run.ctx().flags.verbose);
-    Ok(())
+    Ok(vec![files, group])
 }
 
-fn show_exceptions(run: &Run<'_>, profile: &str) -> Result<(), Fail> {
-    let mut group = Group::new("Installer exceptions");
+fn exceptions(run: &Run<'_>, profile: &str) -> Result<Vec<Group>, Fail> {
+    let mut group = Group::new("Installer exceptions", run.ctx().flags.verbose);
     let manifest = Exceptions::read(&run.ctx().root)?;
     let mut rows = BTreeMap::new();
     for recipe in manifest.selected(profile)? {
@@ -626,8 +517,7 @@ fn show_exceptions(run: &Run<'_>, profile: &str) -> Result<(), Fail> {
             None,
         );
     }
-    group.show(run.ctx().flags.verbose);
-    Ok(())
+    Ok(vec![group])
 }
 
 fn item_state(value: &str) -> &'static str {
@@ -645,7 +535,7 @@ fn item_state(value: &str) -> &'static str {
     }
 }
 
-fn action_for<'a>(state: &str, action: &'a str) -> Option<&'a str> {
+fn action_for(state: &str, action: &'static str) -> Option<&'static str> {
     match state {
         "missing" | "drift" | "attention" | "failed" => Some(action),
         "unknown" => Some("Check the details with dots --verbose status."),
@@ -656,46 +546,88 @@ fn action_for<'a>(state: &str, action: &'a str) -> Option<&'a str> {
 struct Group {
     title: &'static str,
     empty: &'static str,
-    rows: Vec<(bool, String)>,
-    counts: BTreeMap<String, usize>,
+    verbose: bool,
+    rows: Vec<String>,
+    actions: Vec<&'static str>,
+    counts: BTreeMap<&'static str, usize>,
+    attention: usize,
 }
 
 impl Group {
-    fn new(title: &'static str) -> Self {
+    fn new(title: &'static str, verbose: bool) -> Self {
         Self {
             title,
             empty: "none declared",
+            verbose,
             rows: Vec::new(),
+            actions: Vec::new(),
             counts: BTreeMap::new(),
+            attention: 0,
         }
     }
 
-    fn add(&mut self, name: &str, state: &str, summary: &str, action: Option<&str>) {
-        *self.counts.entry(state.to_owned()).or_default() += 1;
-        self.rows
-            .push((action.is_some(), format_row(name, state, summary, action)));
+    fn add(
+        &mut self,
+        name: &str,
+        state: &'static str,
+        summary: &str,
+        action: Option<&'static str>,
+    ) {
+        *self.counts.entry(state).or_default() += 1;
+        if let Some(next) = action {
+            self.attention += 1;
+            if !self.actions.contains(&next) {
+                self.actions.push(next);
+            }
+        }
+        if self.verbose {
+            self.rows.push(format_row(name, state, summary, action));
+        } else if action.is_some() && self.rows.len() < 3 {
+            self.rows.push(format_row(name, state, summary, None));
+        }
     }
 
-    fn show(&self, verbose: bool) {
-        if verbose {
+    fn summary(&self) -> String {
+        if self.counts.is_empty() {
+            return self.empty.to_owned();
+        }
+        self.counts
+            .iter()
+            .map(|(state, count)| format!("{count} {state}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn show(&self, run: &Run<'_>, stage: StageId) {
+        if self.attention > 0 {
+            run.issue(
+                stage,
+                Issue::new(
+                    format!("{}: {}", self.title, self.summary()),
+                    self.actions.join(" "),
+                ),
+            );
+        }
+        if self.verbose {
             println!("{}", self.title);
             if self.rows.is_empty() {
                 println!("  {}", self.empty);
             }
-            for (_, line) in &self.rows {
-                println!("{line}");
-            }
-        } else if self.rows.is_empty() {
-            println!("{}: {}", self.title, self.empty);
         } else {
-            let counts = self
-                .counts
-                .iter()
-                .map(|(state, count)| format!("{count} {state}"))
-                .collect::<Vec<_>>();
-            println!("{}: {}", self.title, counts.join(", "));
-            for (_, line) in self.rows.iter().filter(|(attention, _)| *attention).take(3) {
-                println!("{line}");
+            println!("{}: {}", self.title, self.summary());
+        }
+        for row in &self.rows {
+            println!("{row}");
+        }
+        if !self.verbose {
+            if self.attention > self.rows.len() {
+                println!(
+                    "  … {} more needing attention",
+                    self.attention - self.rows.len()
+                );
+            }
+            for next in &self.actions {
+                println!("    {next}");
             }
         }
     }
@@ -721,7 +653,13 @@ fn format_row(name: &str, status: &str, summary: &str, action: Option<&str>) -> 
 fn one_line(value: &str) -> String {
     value
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if crate::ui::needs_terminal_escape(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim()
         .to_owned()
@@ -750,8 +688,8 @@ mod tests {
     #[test]
     fn status_fields_fit_on_one_line() {
         assert_eq!(
-            one_line(" tool\titem\u{1b}\nversion "),
-            "tool item  version"
+            one_line(" tool\titem\u{1b}\nversion\u{202e}1\u{2028}2 "),
+            "tool item  version 1 2"
         );
     }
 }

@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -252,6 +252,12 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     Ok(serde_json::from_reader(BufReader::new(file))?)
 }
 
+fn write_json(file: &mut File, data: &(impl Serialize + ?Sized)) -> io::Result<()> {
+    let mut buffer = BufWriter::new(file);
+    serde_json::to_writer(&mut buffer, data)?;
+    buffer.flush()
+}
+
 const SAVED_PREFIX: &str = "saved-";
 
 fn publication_order(name: &str) -> Option<u64> {
@@ -273,7 +279,7 @@ pub(crate) fn save(env: &Env, report: &Report, log_id: Option<&str>) -> io::Resu
 
     let dir = dir(env)?;
     let mut pending = Builder::new().prefix(".pending-").tempfile_in(&dir)?;
-    serde_json::to_writer(pending.as_file_mut(), &Stored { report, log_id })?;
+    write_json(pending.as_file_mut(), &Stored { report, log_id })?;
     let token = pending
         .path()
         .file_name()
@@ -301,7 +307,7 @@ pub(crate) fn save(env: &Env, report: &Report, log_id: Option<&str>) -> io::Resu
     Ok(())
 }
 
-pub fn list(env: &Env, command: Option<Command>) -> io::Result<Vec<Entry>> {
+fn candidates(env: &Env) -> io::Result<Vec<Id>> {
     let state = env.state_dir()?;
     let dir = state.join("reports");
     for (path, forbidden_mode) in [(&state, 0o022), (&dir, 0o077)] {
@@ -311,36 +317,85 @@ pub fn list(env: &Env, command: Option<Command>) -> io::Result<Vec<Entry>> {
             Err(error) => return Err(error),
         }
     }
-    let mut reports = Vec::new();
+    let mut files = Vec::new();
     for file in fs::read_dir(dir)? {
-        let file = file?;
-        let Some(name) = file
-            .file_name()
-            .into_string()
-            .ok()
-            .filter(|name| name.ends_with(".json"))
-        else {
-            continue;
-        };
-        let Ok(report) = read_json::<Report>(&file.path()) else {
-            continue;
-        };
-        if command.is_none_or(|wanted| wanted == report.command) {
-            reports.push(Entry {
-                id: Id(name),
-                command: report.command,
-                finished_at_ms: report.finished_at_ms,
-                status: report.status,
-            });
+        if let Ok(name) = file?.file_name().into_string()
+            && name.ends_with(".json")
+        {
+            files.push(Id(name));
         }
     }
-    reports.sort_unstable_by(|a, b| {
-        publication_order(&b.id.0)
-            .cmp(&publication_order(&a.id.0))
-            .then_with(|| b.finished_at_ms.cmp(&a.finished_at_ms))
-            .then_with(|| b.id.0.cmp(&a.id.0))
-    });
+    Ok(files)
+}
+
+impl Entry {
+    fn order(&self) -> (Option<u64>, u64, &str) {
+        (
+            publication_order(&self.id.0),
+            self.finished_at_ms,
+            &self.id.0,
+        )
+    }
+}
+
+fn read_entry(env: &Env, id: Id, command: Option<Command>) -> Option<(Entry, Report)> {
+    let report: Report = read_json(&path(env, &id).ok()?).ok()?;
+    if command.is_some_and(|wanted| wanted != report.command) {
+        return None;
+    }
+    let entry = Entry {
+        id,
+        command: report.command,
+        finished_at_ms: report.finished_at_ms,
+        status: report.status,
+    };
+    Some((entry, report))
+}
+
+pub fn list(env: &Env, command: Option<Command>) -> io::Result<Vec<Entry>> {
+    list_with(env, command, |_| ())
+        .map(|entries| entries.into_iter().map(|(entry, ())| entry).collect())
+}
+
+/// Project only what the listing needs while the validated report is in hand.
+/// In particular, do not keep every report's log tails in memory.
+pub(crate) fn list_with<T>(
+    env: &Env,
+    command: Option<Command>,
+    summarize: impl Fn(&Report) -> T,
+) -> io::Result<Vec<(Entry, T)>> {
+    let mut reports = Vec::new();
+    for id in candidates(env)? {
+        if let Some((entry, report)) = read_entry(env, id, command) {
+            let summary = summarize(&report);
+            reports.push((entry, summary));
+        }
+    }
+    reports.sort_unstable_by(|(a, _), (b, _)| b.order().cmp(&a.order()));
     Ok(reports)
+}
+
+pub(crate) fn latest(env: &Env, command: Command) -> io::Result<Option<Report>> {
+    let mut files = candidates(env)?;
+    files.sort_unstable_by_key(|id| std::cmp::Reverse(publication_order(&id.0)));
+    let mut best: Option<(Entry, Report)> = None;
+    for id in files {
+        // Older filenames lack publication numbers. Compare timestamps and
+        // names within a tie, just as a full listing does.
+        if let Some((entry, _)) = &best
+            && publication_order(&id.0) < entry.order().0
+        {
+            break;
+        }
+        if let Some((entry, report)) = read_entry(env, id, Some(command))
+            && best
+                .as_ref()
+                .is_none_or(|(current, _)| entry.order() > current.order())
+        {
+            best = Some((entry, report));
+        }
+    }
+    Ok(best.map(|(_, report)| report))
 }
 
 pub fn load(env: &Env, id: &Id) -> io::Result<Report> {
@@ -402,7 +457,7 @@ fn fragment_dir(path: &Path) -> io::Result<&Path> {
 pub(crate) fn save_fragment(path: &Path, stages: &[Stage]) -> io::Result<()> {
     let dir = fragment_dir(path)?;
     let mut pending = Builder::new().prefix(".fragment-").tempfile_in(dir)?;
-    serde_json::to_writer(pending.as_file_mut(), stages)?;
+    write_json(pending.as_file_mut(), stages)?;
     pending.persist(path)?;
     Ok(())
 }

@@ -7,9 +7,14 @@ use toml_edit::Item;
 
 use super::Config;
 
-pub(super) fn show(ctx: &Ctx, config: Config, mas: bool) -> Result<u8, Fail> {
-    let selected = &config.environments;
-    let hooks = hooks::list(&ctx.root, hooks::Dir::Update, &config.vars, &config.profile)?;
+pub(super) fn show(ctx: &Ctx, mut config: Config, mas: bool) -> Result<u8, Fail> {
+    let selected = &config.selected.active_environments();
+    let hooks = hooks::list(
+        &ctx.root,
+        hooks::Dir::Update,
+        &config.vars,
+        config.profile(),
+    )?;
     println!("dots up --dry-run · local preview · no changes");
     println!(
         "Configuration: {:?} (environments: {:?})",
@@ -17,15 +22,20 @@ pub(super) fn show(ctx: &Ctx, config: Config, mas: bool) -> Result<u8, Fail> {
         selected
     );
     println!("Checkpoint tracked settings before and after the update, if any.");
-    let source = sync::status::preview(ctx, config.vars.source_repo);
+    let source = sync::status::preview(ctx, config.vars.source_repo.take());
     if let Some(issue) = source.issue {
         println!("Sync needs attention: {}", issue.diagnostic);
+        println!("  Next: {}", issue.next);
     } else if source.branch.is_empty() {
         println!("Sync would defer: configuration is outside a Git checkout.");
+        println!("  Next: {}", sync::GUIDE);
     } else if source.origin.is_none() {
         println!("Sync: skipped (local only). Apply dotfiles locally.");
     } else {
         println!("Sync: remote changes unknown. Sync may change the plan and apply dotfiles.");
+        if source.branch == "dev" {
+            println!("  {}", source.unpushed_summary());
+        }
         if source.edits.is_empty() {
             println!("  No public working tree edits found.");
         } else {
@@ -75,7 +85,7 @@ pub(super) fn show(ctx: &Ctx, config: Config, mas: bool) -> Result<u8, Fail> {
                     "Package"
                         if config
                             .exceptions
-                            .held_by_for(name, &config.profile)
+                            .held_by_for(name, config.profile())
                             .is_some() =>
                     {
                         "held by installer exception"
@@ -98,7 +108,7 @@ pub(super) fn show(ctx: &Ctx, config: Config, mas: bool) -> Result<u8, Fail> {
     }
     println!("Installed state and exact upgrades (including mise and dots) unknown.");
     println!("Selected scripts (effects unknown, none executed):");
-    for recipe in config.exceptions.selected_rows(&config.profile) {
+    for recipe in config.exceptions.selected_rows(config.profile()) {
         let flag = if recipe.install_only {
             " --install-only"
         } else {

@@ -164,6 +164,20 @@ fn new_status_prints_version_and_links_before_an_unusable_mise_diagnostic() {
 }
 
 #[test]
+fn new_status_reports_an_unavailable_child_directory_as_startup_failure() {
+    let world = World::new();
+    minimal(&world, "");
+    let result = output(
+        with_mise(&world)
+            .env("TMPDIR", world.root().join("config.toml"))
+            .arg("status"),
+        2,
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("children's PATH"));
+    assert_eq!(read_report(&world)["status"], 2);
+}
+
+#[test]
 fn new_status_keeps_an_invalid_selected_profile_in_the_startup_report() {
     let world = World::new();
     minimal(&world, "");
@@ -741,4 +755,140 @@ fn new_status_only_suggests_dev_adoption_for_eligible_main_without_switching() {
         ahead.contains("cannot switch main") && !ahead.contains("Run dots sync"),
         "{ahead}"
     );
+}
+
+#[test]
+fn new_status_overlaps_inventory_without_probing_hidden_programs() {
+    let world = World::new();
+    minimal(&world, "");
+    let bin = world.home().join("bin");
+    fs::create_dir(&bin).unwrap();
+    script(&bin.join("gh"), r#": > "$HOME/gh-ran"; echo gh"#);
+    let mise = bin.join("mise");
+    script(
+        &mise,
+        r#"
+case "$*" in
+  --version)
+    [ -z "${MISE_ENV+x}" ] || exit 94
+    echo v >> "$HOME/versions"; echo 2026.11.9; exit ;;
+  'which ruby') exit 1 ;;
+  'bootstrap packages status --json') name=packages ;;
+  'ls --current --json') name=tools ;;
+  'bootstrap dotfiles status --json') name=files ;;
+  *) exit 92 ;;
+esac
+echo ready >> "$HOME/$name"
+i=0
+until [ -f "$HOME/packages" ] && [ -f "$HOME/tools" ] && [ -f "$HOME/files" ]; do
+  i=$((i + 1))
+  [ "$i" -lt 100 ] || exit 93
+  /bin/sleep 0.02
+done
+if [ "$name" = tools ]; then
+  echo '{"a":[{"installed":false}],"b":[{"installed":false}],"c":[{"installed":false}],"d":[{"installed":false}],"e":[{"installed":false}]}'
+else
+  echo '{}'
+fi
+"#,
+    );
+    let path = env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let status = output(
+        world
+            .dots()
+            .env("PATH", &path)
+            .env("MISE_ENV", "other-project")
+            .env("DOTS_MISE_BIN", &mise)
+            .arg("status"),
+        0,
+    );
+    let stdout = String::from_utf8(status.stdout).unwrap();
+    assert!(!world.home().join("gh-ran").exists());
+    assert_eq!(
+        fs::read_to_string(world.home().join("packages")).unwrap(),
+        "ready\n"
+    );
+    assert_eq!(
+        fs::read_to_string(world.home().join("versions")).unwrap(),
+        "v\n"
+    );
+    assert!(
+        stdout.contains("2 more") && !stdout.contains("d@"),
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("Install the selected tools").count(), 1);
+    assert!(stdout.find("Packages:").unwrap() < stdout.find("Tools:").unwrap());
+    assert!(stdout.find("Tools:").unwrap() < stdout.find("Dotfiles:").unwrap());
+    let report = read_report(&world);
+    let stages = report["stages"].as_array().unwrap();
+    assert_eq!(
+        stages
+            .iter()
+            .map(|stage| stage["label"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "Programs",
+            "Source",
+            "Packages",
+            "Tools",
+            "Dotfiles and history",
+            "Installer exceptions"
+        ]
+    );
+    let listing = output(world.dots().args(["--verbose", "reports", "status"]), 0);
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing.contains("needs attention (exit 0)"), "{listing}");
+    assert!(listing.contains("Install the selected tools"), "{listing}");
+    let verbose = output(
+        world
+            .dots()
+            .env("PATH", path)
+            .env("DOTS_MISE_BIN", mise)
+            .args(["--verbose", "status"]),
+        0,
+    );
+    assert!(world.home().join("gh-ran").exists());
+    assert!(String::from_utf8_lossy(&verbose.stdout).contains("e@unknown"));
+}
+
+#[test]
+fn new_status_keeps_independent_results_after_probe_failures() {
+    let world = World::new();
+    minimal(&world, "");
+    let mise = world.home().join("mise");
+    script(
+        &mise,
+        r#"
+case "$*" in
+  --version) echo 2026.11.9 ;;
+  'which ruby') exit 1 ;;
+  'bootstrap packages status --json') exit 71 ;;
+  'ls --current --json') echo '{"working":[{"installed":true,"version":"1"}]}' ;;
+  'bootstrap dotfiles status --json') echo 'invalid response' ;;
+  *) exit 92 ;;
+esac
+"#,
+    );
+    let status = output(world.dots().env("DOTS_MISE_BIN", mise).arg("status"), 1);
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        text.contains("Tools: 1 ok") && text.contains("Installer exceptions:"),
+        "{text}"
+    );
+    let errors = String::from_utf8(status.stderr).unwrap();
+    let mut lines = errors.lines();
+    assert!(lines.next().unwrap().contains("read declared packages"));
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .contains("inspect dotfiles and history")
+    );
+    assert!(lines.next().is_none(), "{errors}");
+    let report = read_report(&world);
+    let stages = &report["stages"];
+    assert_eq!(stages[2]["outcome"], "failed");
+    assert_eq!(stages[3]["outcome"], "completed");
+    assert_eq!(stages[4]["outcome"], "failed");
+    assert_eq!(stages[5]["outcome"], "completed");
 }

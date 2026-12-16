@@ -159,3 +159,38 @@ fn concurrent_saves_remain_ordered_and_retained() {
         .collect();
     assert_eq!(retained, statuses[..10]);
 }
+
+#[test]
+fn fast_replay_matches_listing_across_bad_files_ties_and_clock_rollback() {
+    let fixture = tempfile::tempdir().unwrap();
+    let env = fixture_env(fixture.path());
+    let directory = dir(&env).unwrap();
+    let save_as = |name: &str, data: &[u8]| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join(name))
+            .unwrap();
+        file.write_all(data).unwrap();
+    };
+    let check = |expected| {
+        let listed = list(&env, Some(Command::Up)).unwrap();
+        let latest = latest(&env, Command::Up).unwrap().unwrap();
+        assert_eq!(latest, load(&env, &listed[0].id).unwrap());
+        assert_eq!(latest.status, expected);
+    };
+    let saved = |time, status| serde_json::to_vec(&update_report(time, status)).unwrap();
+    save_as("legacy-a.json", &saved(42, 1));
+    save_as("legacy-b.json", &saved(41, 2));
+    check(1);
+    save_as("saved-9-x.json", &saved(40, 3));
+    save_as("saved-10-a.json", &saved(22, 4));
+    save_as("saved-10-b.json", &saved(22, 5));
+    save_as("saved-11-x.json", b"{");
+    let mut other = update_report(43, 6);
+    other.command = Command::Status;
+    save_as("saved-12-x.json", &serde_json::to_vec(&other).unwrap());
+    std::os::unix::fs::symlink("legacy-a.json", directory.join("saved-13-x.json")).unwrap();
+    check(5);
+}

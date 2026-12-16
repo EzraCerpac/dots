@@ -190,3 +190,32 @@ fn unchanged_reports_rejects_invalid_arguments() {
         assert!(!output.stderr.is_empty(), "{output:?}");
     }
 }
+
+#[test]
+fn new_verbose_reports_show_next_actions_without_log_tails() {
+    let world = World::new();
+    let mut report = fixture("up", 100, 0);
+    report["next"] = json!("dots up --mas");
+    report["stages"] = json!([{
+        "id": 0, "label": "Tools\n\u{202e}", "alongside": false, "outcome": "deferred",
+        "changes": [{"item": "sample", "before": "1", "after": "2"}],
+        "issues": [{"diagnostic": "private reason", "next": "Run dots up.\u{1b}", "tail": "private output"}]
+    }]);
+    save(&world, "saved-1-action.json", report);
+    let list = dots(&world)
+        .args(["--verbose", "reports", "up"])
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let text = String::from_utf8(list.stdout).unwrap();
+    assert!(text.contains("Rerun: dots up --mas"), "{text}");
+    assert!(text.contains("Stages: 1 · Changes: 1"), "{text}");
+    assert!(
+        text.contains(r"Tools\n\u{202e} · Next: Run dots up.\u{1b}"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("private output") && !text.contains("private reason"),
+        "{text}"
+    );
+}

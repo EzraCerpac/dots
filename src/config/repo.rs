@@ -162,15 +162,8 @@ pub fn checkout_shape(
         .canonicalize()
         .map_err(|err| super::file_error(&common, err))?;
     let version = read(&["--version"], false)?.unwrap_or_default();
-    let mut exists = |marker: &str| -> Result<bool, Fail> {
-        let path = read(&["rev-parse", "--git-path", marker], false)?.unwrap_or_default();
-        let path = root.join(OsStr::from_bytes(unline(&path)));
-        path.try_exists()
-            .map_err(|err| super::file_error(&path, err))
-    };
-    let legacy_sync = exists("dots-dev.json")?;
-    let mut operations = Vec::new();
-    for marker in [
+    const MARKERS: &[&str] = &[
+        "dots-dev.json",
         "MERGE_HEAD",
         "rebase-merge",
         "rebase-apply",
@@ -178,9 +171,38 @@ pub fn checkout_shape(
         "REVERT_HEAD",
         "BISECT_LOG",
         "sequencer",
-    ] {
-        if exists(marker)? {
-            operations.push(marker);
+    ];
+    // Let Git resolve worktree-specific paths together. rev-parse uses LF
+    // separators, so query separately when a directory itself contains LF.
+    let mut args = vec!["rev-parse"];
+    for marker in MARKERS {
+        args.extend(["--git-path", marker]);
+    }
+    let paths = read(&args, false)?.unwrap_or_default();
+    let rows: Vec<_> = unline(&paths).split(|&b| b == b'\n').collect();
+    let mut legacy_sync = false;
+    let mut operations = Vec::new();
+    for (index, &marker) in MARKERS.iter().enumerate() {
+        let single;
+        let bytes = if rows.len() == MARKERS.len() {
+            rows[index]
+        } else {
+            single = read(&["rev-parse", "--git-path", marker], false)?.unwrap_or_default();
+            unline(&single)
+        };
+        let path = root.join(OsStr::from_bytes(bytes));
+        if !path.ends_with(marker) {
+            return Err(Fail::new(1, "Git returned an unexpected operation path"));
+        }
+        if path
+            .try_exists()
+            .map_err(|err| super::file_error(&path, err))?
+        {
+            if marker == "dots-dev.json" {
+                legacy_sync = true;
+            } else {
+                operations.push(marker);
+            }
         }
     }
     Ok(CheckoutShape {

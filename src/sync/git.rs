@@ -59,13 +59,18 @@ impl<'a> Git<'a> {
         &self.cwd
     }
 
+    pub fn check_cancelled(&self) -> io::Result<()> {
+        if self.run.is_some_and(Run::cancelled) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
     pub fn command(
         &self,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> io::Result<Command> {
-        if self.run.is_some_and(Run::cancelled) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
+        self.check_cancelled()?;
         // Checkout selection must be independent of the caller's Git overrides.
         // Keep the user's normal Git authentication environment.
         let mut cmd = self

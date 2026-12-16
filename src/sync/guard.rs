@@ -29,7 +29,10 @@ impl Image {
         let Some(entry) = entry else {
             return Ok(Self::Absent);
         };
-        let bytes = git.get(["cat-file", "blob", &entry.oid])?;
+        Self::from_blob(entry, git.get(["cat-file", "blob", &entry.oid])?)
+    }
+
+    pub fn from_blob(entry: &Entry, bytes: Vec<u8>) -> io::Result<Self> {
         match entry.mode.as_str() {
             "100644" => Ok(Self::Regular { bytes, mode: 0o644 }),
             "100755" => Ok(Self::Regular { bytes, mode: 0o755 }),

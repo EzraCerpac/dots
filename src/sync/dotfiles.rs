@@ -484,12 +484,9 @@ impl Copies {
                 continue;
             }
             let destination = absolute_target(run, &target.target)?;
-            let rules = configs.rules(run, &target, &destination);
-            if rules.create_only
-                || (target.origin.is_some()
-                    && configs.definition(run, &target, &destination).is_none()
-                    && configs.group(run, &target, &destination).is_none())
-            {
+            let resolved = configs.resolve(run, &target, &destination);
+            let rules = resolved.rules(&target);
+            if rules.create_only || (target.origin.is_some() && resolved.is_empty()) {
                 continue;
             }
             let Some(source) = target.effective_source() else {
@@ -856,28 +853,16 @@ impl Copies {
         let mut jobs = BTreeMap::new();
         let mut results = BTreeMap::new();
         let mut planned_paths = BTreeSet::new();
-        let mut group_members = BTreeMap::<String, Vec<PathBuf>>::new();
+        let mut group_members = BTreeMap::<&str, Vec<PathBuf>>::new();
         for target in targets {
             if matches!(target.mode.as_str(), "track" | "track-local") {
                 continue;
             }
             let path = absolute_target(run, &target.target)?;
             planned_paths.insert(path.clone());
-            let declaration = configs.definition(run, target, &path);
-            let group = declaration
-                .and_then(|decl| decl.group)
-                .or_else(|| configs.group(run, target, &path));
-            for name in [
-                group.map(|(name, _)| name),
-                declaration.map(|decl| decl.name),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                group_members
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(path.clone());
+            let resolved = configs.resolve(run, target, &path);
+            for (name, _) in [resolved.group, resolved.definition].into_iter().flatten() {
+                group_members.entry(name).or_default().push(path.clone());
             }
             let Some(selected) = active
                 .iter()
@@ -892,10 +877,8 @@ impl Copies {
                 results.insert(path, false);
                 continue;
             };
-            let definition = declaration.map(|decl| decl.item.clone());
-            if configs.declaration_signature(run, target, &path, hook_permissions)
-                != active_configs.declaration_signature(run, selected, &path, hook_permissions)
-            {
+            let live = active_configs.resolve(run, selected, &path);
+            if resolved.signature(hook_permissions) != live.signature(hook_permissions) {
                 path_issue(
                     receipt,
                     "Kept a dotfile whose validated declaration changed",
@@ -905,7 +888,7 @@ impl Copies {
                 results.insert(path, false);
                 continue;
             }
-            if target.origin.is_some() && definition.is_none() && group.is_none() {
+            if target.origin.is_some() && resolved.is_empty() {
                 path_issue(
                     receipt,
                     "Kept a dotfile whose declaration could not be verified",
@@ -915,18 +898,18 @@ impl Copies {
                 results.insert(path, false);
                 continue;
             }
-            let depends = [definition.as_ref(), group.map(|(_, item)| item)]
+            let depends = [resolved.definition, resolved.group]
                 .into_iter()
                 .flatten()
-                .filter_map(|item| item.get("depends"))
-                .flat_map(strings)
+                .filter_map(|(_, item)| item.get("depends"))
+                .flat_map(string_values)
                 .collect::<Vec<_>>();
-            jobs.insert(path, (selected, definition, depends));
+            jobs.insert(path, (selected, resolved, depends));
         }
 
         let mut observed = validated.apply.observed.clone();
         observed.append(&mut self.observed);
-        let dependencies = |names: &[String], current: &Path| {
+        let dependencies = |names: &[&str], current: &Path| {
             names
                 .iter()
                 .flat_map(|name| {
@@ -981,7 +964,7 @@ impl Copies {
                 );
                 break;
             };
-            let (target, definition, depends) = jobs.remove(&path).expect("job was present");
+            let (target, resolved, depends) = jobs.remove(&path).expect("job was present");
             let waiting_for = dependencies(&depends, &path);
             if waiting_for
                 .iter()
@@ -1015,7 +998,7 @@ impl Copies {
                     &observed,
                     &path,
                     target,
-                    definition.as_ref(),
+                    resolved,
                     validated,
                     &planned_paths,
                     &sealed_sources,
@@ -1206,14 +1189,14 @@ impl Copies {
         observed: &BTreeMap<PathBuf, Image>,
         destination: &Path,
         target: &Target,
-        definition: Option<&Item>,
+        resolved: Resolved<'_>,
         validated: &Validated,
         planned_paths: &BTreeSet<PathBuf>,
         sealed_sources: &BTreeSet<PathBuf>,
         former_directory_leaf: bool,
     ) -> io::Result<bool> {
-        let configs = &validated.apply.configs;
-        let rules = configs.rules(run, target, destination);
+        let definition = resolved.definition.map(|(_, item)| item);
+        let rules = resolved.rules(target);
         if rules.create_only && filesystem.read_path(fs_relative(destination)?)? != Image::Absent {
             return Ok(true);
         }
@@ -1873,15 +1856,15 @@ fn fs_relative(path: &Path) -> io::Result<&Path> {
     Ok(relative)
 }
 
-struct Rules {
-    exclude: Vec<String>,
+struct Rules<'a> {
+    exclude: Option<&'a Item>,
     dot_prefix: bool,
     manifest: bool,
-    permissions: Option<String>,
+    permissions: Option<&'a str>,
     create_only: bool,
 }
 
-impl Rules {
+impl Rules<'_> {
     fn destination(&self, path: &Path) -> PathBuf {
         if !self.dot_prefix {
             return path.to_owned();
@@ -1906,7 +1889,7 @@ fn copy_entry(
     source: &Path,
     destination: &Path,
     target: &Path,
-    rules: &Rules,
+    rules: &Rules<'_>,
 ) -> io::Result<Option<(PathBuf, Option<Entry>)>> {
     if let Ok(relative) = source.strip_prefix(git.root()) {
         let leaf = target.strip_prefix(destination).map_err(io::Error::other)?;
@@ -1942,7 +1925,7 @@ fn stage_tree(
     run: &Run<'_>,
     git_dir: &Path,
     source: &Path,
-    rules: &Rules,
+    rules: &Rules<'_>,
 ) -> io::Result<BTreeMap<PathBuf, Image>> {
     let stage = private_dir(git_dir, "copy-directory-")?;
     let output = stage.path().join("output");
@@ -1955,20 +1938,16 @@ fn stage_tree(
     if rules.manifest {
         definition.insert("manifest", value("git"));
     }
-    if let Some(permissions) = &rules.permissions {
-        definition.insert("permissions", value(permissions.as_str()));
+    if let Some(permissions) = rules.permissions {
+        definition.insert("permissions", value(permissions));
     }
-    if !rules.exclude.is_empty() {
-        definition.insert(
-            "exclude",
-            value(
-                rules
-                    .exclude
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<toml_edit::Array>(),
-            ),
-        );
+    let exclude = rules
+        .exclude
+        .into_iter()
+        .flat_map(string_values)
+        .collect::<toml_edit::Array>();
+    if !exclude.is_empty() {
+        definition.insert("exclude", value(exclude));
     }
     let config = dotfile_config(&output, Item::Table(definition))?;
     isolated_apply(run, stage.path(), &config)?;
@@ -2045,44 +2024,33 @@ struct LoadedConfig {
     is_override: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Declaration<'a> {
-    name: &'a str,
-    item: &'a Item,
-    group: Option<(&'a str, &'a Item)>,
+type NamedItem<'a> = (&'a str, &'a Item);
+
+struct Resolved<'a> {
+    definition: Option<NamedItem<'a>>,
+    group: Option<NamedItem<'a>>,
 }
 
-impl<'a> Declaration<'a> {
-    fn variants(self) -> impl Iterator<Item = &'a toml_edit::Value> {
-        self.item
-            .get("variants")
-            .and_then(Item::as_array)
-            .into_iter()
-            .flatten()
-    }
+fn entries<'a>(item: &'a Item, key: &'static str) -> impl Iterator<Item = NamedItem<'a>> {
+    item.get(key)
+        .and_then(Item::as_table_like)
+        .into_iter()
+        .flat_map(toml_edit::TableLike::iter)
 }
 
-fn declarations_in(doc: &DocumentMut) -> Vec<Declaration<'_>> {
-    let mut entries = Vec::new();
-    if let Some(dotfiles) = doc.get("dotfiles").and_then(Item::as_table_like) {
-        entries.extend(dotfiles.iter().map(|(name, item)| Declaration {
-            name,
-            item,
-            group: None,
-        }));
-    }
-    if let Some(groups) = doc.get("dotfile_groups").and_then(Item::as_table_like) {
-        for (group_name, group) in groups.iter() {
-            if let Some(dotfiles) = group.get("entries").and_then(Item::as_table_like) {
-                entries.extend(dotfiles.iter().map(|(name, item)| Declaration {
-                    name,
-                    item,
-                    group: Some((group_name, group)),
-                }));
-            }
-        }
-    }
-    entries
+fn declarations_in(doc: &Item) -> impl Iterator<Item = (NamedItem<'_>, Option<NamedItem<'_>>)> {
+    let direct = entries(doc, "dotfiles").map(|entry| (entry, None));
+    let grouped = entries(doc, "dotfile_groups")
+        .flat_map(|group| entries(group.1, "entries").map(move |entry| (entry, Some(group))));
+    direct.chain(grouped)
+}
+
+fn variants(item: &Item) -> impl Iterator<Item = &toml_edit::InlineTable> {
+    item.get("variants")
+        .and_then(Item::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml_edit::Value::as_inline_table)
 }
 
 fn omit_permissions(item: &mut Item) {
@@ -2151,120 +2119,78 @@ impl Configs {
         Ok(result)
     }
 
-    fn definition(&self, run: &Run<'_>, target: &Target, path: &Path) -> Option<Declaration<'_>> {
+    fn resolve(&self, run: &Run<'_>, target: &Target, path: &Path) -> Resolved<'_> {
         let matches_target = |name: &str| {
             Path::new(name) == target.target
                 || absolute_target(run, Path::new(name)).is_ok_and(|resolved| resolved == path)
         };
-        self.docs
-            .iter()
-            .rev()
-            .filter(|(config, _)| {
-                target
-                    .origin
-                    .as_ref()
-                    .is_none_or(|origin| *config == origin.config)
-            })
-            .find_map(|(config, doc)| {
-                let mut declarations = declarations_in(doc);
-                let direct = declarations
-                    .iter()
-                    .copied()
-                    .filter(|decl| {
-                        matches_target(decl.name)
-                            || decl.variants().any(|variant| {
-                                variant
-                                    .as_inline_table()
-                                    .and_then(|variant| variant.get("target"))
-                                    .and_then(toml_edit::Value::as_str)
-                                    .is_some_and(matches_target)
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                if !direct.is_empty() {
-                    return match direct.as_slice() {
-                        [decl] => Some(*decl),
-                        _ => None,
-                    };
-                }
-                let parent = config.parent()?;
-                let source = target.effective_source()?;
-                // Native status publishes the selected destination and its
-                // origin. A unique source binds a rendered variant back to
-                // the declaration containing its guards and dependencies.
-                declarations.retain(|decl| {
-                    decl.variants().any(|variant| {
+        let docs = self.docs.iter().rev().filter(|(config, _)| {
+            target
+                .origin
+                .as_ref()
+                .is_none_or(|origin| *config == origin.config)
+        });
+        let declaration = docs.clone().find_map(|(config, doc)| {
+            let mut direct = declarations_in(doc.as_item()).filter(|((name, item), _)| {
+                matches_target(name)
+                    || variants(item).any(|variant| {
                         variant
-                            .as_inline_table()
-                            .is_some_and(|variant| variant.contains_key("target"))
-                    }) && decl
-                        .item
+                            .get("target")
+                            .and_then(toml_edit::Value::as_str)
+                            .is_some_and(matches_target)
+                    })
+            });
+            if let Some(first) = direct.next() {
+                return direct.next().is_none().then_some(first);
+            }
+            // Only a unique source can bind a rendered variant, and only
+            // when there was no direct match in this document.
+            let parent = config.parent()?;
+            let source = target.effective_source()?;
+            let mut rendered = declarations_in(doc.as_item()).filter(|((_, item), _)| {
+                variants(item).any(|variant| variant.contains_key("target"))
+                    && item
                         .get("source")
                         .and_then(Item::as_str)
                         .is_some_and(|declared| {
                             let declared = Path::new(declared);
-                            let resolved = absolute_target(run, declared)
-                                .unwrap_or_else(|_| parent.join(declared));
-                            resolved == source
+                            absolute_target(run, declared).unwrap_or_else(|_| parent.join(declared))
+                                == source
                         })
-                });
-                match declarations.as_slice() {
-                    [decl] => Some(*decl),
-                    _ => None,
-                }
-            })
+            });
+            let first = rendered.next()?;
+            rendered.next().is_none().then_some(first)
+        });
+        let group = declaration.and_then(|(_, group)| group).or_else(|| {
+            docs.flat_map(|(_, doc)| entries(doc.as_item(), "dotfile_groups"))
+                .find(|(_, group)| {
+                    let dest = group.get("target").and_then(Item::as_str).unwrap_or("~");
+                    absolute_target(run, Path::new(dest)).is_ok_and(|dest| dest == path)
+                        || group
+                            .get("entries")
+                            .and_then(Item::as_table_like)
+                            .is_some_and(|entries| {
+                                target
+                                    .target
+                                    .to_str()
+                                    .and_then(|name| entries.get(name))
+                                    .is_some()
+                            })
+                })
+        });
+        Resolved {
+            definition: declaration.map(|(entry, _)| entry),
+            group,
+        }
+    }
+}
+
+impl Resolved<'_> {
+    fn is_empty(&self) -> bool {
+        self.definition.is_none() && self.group.is_none()
     }
 
-    fn group<'a>(
-        &'a self,
-        run: &Run<'_>,
-        target: &Target,
-        path: &Path,
-    ) -> Option<(&'a str, &'a Item)> {
-        self.docs
-            .iter()
-            .rev()
-            .filter(|(config, _)| {
-                target
-                    .origin
-                    .as_ref()
-                    .is_none_or(|origin| *config == origin.config)
-            })
-            .flat_map(|(_, doc)| {
-                doc.get("dotfile_groups")
-                    .and_then(Item::as_table_like)
-                    .into_iter()
-                    .flat_map(toml_edit::TableLike::iter)
-            })
-            .find(|(_, group)| {
-                let dest = group.get("target").and_then(Item::as_str).unwrap_or("~");
-                if absolute_target(run, Path::new(dest)).is_ok_and(|dest| dest == path) {
-                    return true;
-                }
-                group
-                    .get("entries")
-                    .and_then(Item::as_table_like)
-                    .is_some_and(|entries| {
-                        target
-                            .target
-                            .to_str()
-                            .and_then(|name| entries.get(name))
-                            .is_some()
-                    })
-            })
-    }
-
-    fn declaration_signature(
-        &self,
-        run: &Run<'_>,
-        target: &Target,
-        path: &Path,
-        hook_permissions: bool,
-    ) -> (Option<String>, Option<String>) {
-        let declaration = self.definition(run, target, path);
-        let group = declaration
-            .and_then(|declaration| declaration.group)
-            .or_else(|| self.group(run, target, path));
+    fn signature(&self, hook_permissions: bool) -> (Option<String>, Option<String>) {
         let signature = |item: &Item, group: bool| {
             if !hook_permissions {
                 return item.to_string();
@@ -2281,23 +2207,18 @@ impl Configs {
             item.to_string()
         };
         (
-            declaration.map(|declaration| signature(declaration.item, false)),
-            group.map(|(_, item)| signature(item, true)),
+            self.definition.map(|(_, item)| signature(item, false)),
+            self.group.map(|(_, item)| signature(item, true)),
         )
     }
 
-    fn rules(&self, run: &Run<'_>, target: &Target, path: &Path) -> Rules {
-        let definition = self.definition(run, target, path);
-        let group = definition
-            .and_then(|definition| definition.group)
-            .or_else(|| self.group(run, target, path))
-            .map(|(_, item)| item);
+    fn rules<'a>(&'a self, target: &'a Target) -> Rules<'a> {
         let property = |name| {
-            definition
-                .and_then(|definition| definition.item.get(name))
-                .or_else(|| group.and_then(|item| item.get(name)))
+            self.definition
+                .and_then(|(_, item)| item.get(name))
+                .or_else(|| self.group.and_then(|(_, item)| item.get(name)))
         };
-        let exclude = property("exclude").map(strings).unwrap_or_default();
+        let exclude = property("exclude");
         let dot_prefix = property("dot_prefix")
             .and_then(Item::as_bool)
             .unwrap_or(false);
@@ -2309,7 +2230,7 @@ impl Configs {
             exclude,
             dot_prefix,
             manifest,
-            permissions: target.permissions.clone(),
+            permissions: target.permissions.as_deref(),
             create_only,
         }
     }
@@ -2541,17 +2462,17 @@ fn reload_config(
     Ok(config)
 }
 
-fn strings(item: &Item) -> Vec<String> {
-    if let Some(value) = item.as_str() {
-        vec![value.into()]
-    } else {
+fn string_values(item: &Item) -> impl Iterator<Item = &str> {
+    item.as_str().into_iter().chain(
         item.as_array()
             .into_iter()
             .flatten()
-            .filter_map(toml_edit::Value::as_str)
-            .map(str::to_owned)
-            .collect()
-    }
+            .filter_map(toml_edit::Value::as_str),
+    )
+}
+
+fn strings(item: &Item) -> Vec<String> {
+    string_values(item).map(str::to_owned).collect()
 }
 
 fn invoke(run: &Run<'_>, root: &Path, selectors: &str, expression: &str) -> io::Result<ExitStatus> {

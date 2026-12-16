@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
-use super::{ChangeGroup, Issue, Receipt, metadata, page, pager, pager_metadata, patch, store};
+use super::{
+    ChangeGroup, Issue, Receipt, View, metadata, page, pager, pager_metadata, patch, store,
+};
 use crate::Env;
 
 struct Fixture {
@@ -210,17 +212,17 @@ fn metadata_leads_with_recovery_and_preserves_paths_in_replay() {
     receipt
         .recovery_files
         .push(PathBuf::from("/private/copy\x1b[1m"));
-    let live = metadata(&receipt, false);
+    let live = metadata(&receipt, View::Live { saved: true });
     assert!(live.starts_with("NOT SHARED: stopped\n  Retry after fixing the issue\n"));
     assert!(live.contains("kept 2 files on disk"));
     assert!(live.contains("… and 1 more"));
     assert!(!live.contains("file-5"));
     assert!(!live.contains('\x1b'));
-    assert!(metadata(&receipt, true).contains("file-5"));
+    assert!(metadata(&receipt, View::Replay).contains("file-5"));
     let mut local = Receipt::new(None, "add an origin remote to share changes");
     local.local_only = true;
     assert_eq!(
-        metadata(&local, false),
+        metadata(&local, View::Live { saved: true }),
         "dots sync: add an origin remote to share changes\n"
     );
 }
@@ -244,12 +246,12 @@ fn recovery_and_push_outcomes_are_visible_in_saved_receipts() {
         "Recovery copy at {}/private/recovery\\u{{1b}}\\n\\\\u{{1b}}\n",
         directory.path().display()
     );
-    assert!(metadata(&pushed, false).ends_with(&recovery_line));
+    assert!(metadata(&pushed, View::Live { saved: true }).ends_with(&recovery_line));
     store::save(&env, &root, &pushed).unwrap();
     let loaded = store::load(&env, &root).unwrap().unwrap();
     assert!(loaded.issues.is_empty());
     assert_eq!(loaded.recovery_files, [recovery]);
-    let replay = metadata(&loaded, true);
+    let replay = metadata(&loaded, View::Replay);
     assert!(replay.contains(" · pushed dev\n"));
     assert!(replay.ends_with(&recovery_line));
 
@@ -259,11 +261,11 @@ fn recovery_and_push_outcomes_are_visible_in_saved_receipts() {
         Some("2".repeat(40)),
         vec!["changed-file".into()],
     ));
-    let summary = metadata(&saved, false);
+    let summary = metadata(&saved, View::Live { saved: true });
     assert!(summary.contains("saved 1 locally"));
     assert!(summary.contains(" · not pushed\n"));
     let untouched = Receipt::new(Some(root), "nothing to push");
-    let summary = metadata(&untouched, false);
+    let summary = metadata(&untouched, View::Live { saved: true });
     assert!(summary.contains("saved 0 locally"));
     assert!(summary.ends_with(" · nothing to push\n"));
 }
@@ -285,7 +287,7 @@ fn bounded_replay_prioritizes_escaped_recovery_locations() {
     receipt
         .recovery_files
         .push("/private/copy\n\x1b[31m\\u{1b}".into());
-    let metadata = metadata(&receipt, true);
+    let metadata = metadata(&receipt, View::Replay);
     assert!(metadata.len() > patch::MAX_BYTES);
     let (output, truncated) = pager_metadata(&metadata);
     assert!(truncated);

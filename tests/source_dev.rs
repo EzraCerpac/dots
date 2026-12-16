@@ -1971,6 +1971,13 @@ fn obstruction(shape: &str) {
     f.write(&f.a, "unrelated", "share this\n");
     let receipt = f.sync(&f.a);
     guarded_path_issue(&f, &receipt, "blocked", blocked, incoming);
+    if !f.oracle {
+        for text in [receipt, f.replay(&f.a)] {
+            let (issues, summary) = text.split_once("dots sync: ").unwrap();
+            has(issues, "rerun dots sync");
+            has(summary, "pushed dev · work deferred");
+        }
+    }
     assert_eq!(f.blob("dev", "unrelated"), "share this");
     match shape {
         "symlink parent" => assert_eq!(fs::read_link(&path).unwrap(), Path::new("missing")),

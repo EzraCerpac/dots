@@ -14,7 +14,7 @@ use crate::{Env, config, process::Mise, run::Run};
 
 use super::dotfiles::ApplyPlan;
 use super::git::{Entry, Git, Tree, checked, invalid, local, oid, split};
-use super::guard::{Dir, Image, private_dir, write_private};
+use super::guard::{Dir, Image, private_dir, write_scratch};
 use super::snapshot::Scratch;
 
 #[derive(Debug)]
@@ -177,7 +177,7 @@ pub(super) fn validate(
         } else {
             ignored.push(path.clone());
         }
-        write_private(&destination, image)?;
+        write_scratch(&destination, image)?;
     }
     protect_future_hosts(&root)?;
     let preview_git = scratch.live.at(&root);
@@ -200,7 +200,7 @@ pub(super) fn validate(
     for row in &retired {
         let path = root.join(&row.path);
         fs::remove_file(&path)?;
-        write_private(&path, &row.after)?;
+        write_scratch(&path, &row.after)?;
     }
     if !matches!(fs::symlink_metadata(root.join("config.toml")), Ok(md) if md.is_file()) {
         return Err(invalid("merged configuration has no config.toml"));
@@ -372,7 +372,7 @@ fn write_preview(destination: &Path, image: &Image) -> io::Result<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
-    write_private(destination, image)
+    write_scratch(destination, image)
 }
 
 fn materialize_raw(
@@ -501,14 +501,14 @@ fn materialize_sources(
     for (path, entry) in tree {
         if checkout_config(path)
             || !matches!(entry.mode.as_str(), "100644" | "100755")
-            || !sources.iter().any(|source| path.starts_with(source))
+            || !path.ancestors().any(|parent| sources.contains(parent))
         {
             continue;
         }
         let destination = scratch_destination(root, path)?;
         let image = Image::checkout(&scratch.git, revision, path, Some(entry))?;
         fs::remove_file(&destination)?;
-        write_private(&destination, &image)?;
+        write_scratch(&destination, &image)?;
     }
     Ok(())
 }

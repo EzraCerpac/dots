@@ -59,8 +59,7 @@ impl Image {
                     &argument,
                     entry.oid.as_ref(),
                 ])?;
-                let mode = if entry.mode == "100755" { 0o755 } else { 0o644 };
-                Ok(Self::Regular { bytes, mode })
+                Self::from_blob(entry, bytes)
             }
             _ => Self::from_git(git, entry),
         }
@@ -337,6 +336,16 @@ pub(super) fn private_dir(parent: &Path, prefix: &str) -> io::Result<tempfile::T
 }
 
 pub(super) fn write_private(path: &Path, image: &Image) -> io::Result<()> {
+    write_image(path, image, true)
+}
+
+/// Validation reads these files immediately and discards the entire directory.
+/// Keep exclusive creation and permissions, but no crash recovery depends on them.
+pub(super) fn write_scratch(path: &Path, image: &Image) -> io::Result<()> {
+    write_image(path, image, false)
+}
+
+fn write_image(path: &Path, image: &Image, durable: bool) -> io::Result<()> {
     match image {
         Image::Regular { bytes, mode } => {
             let mut file = OpenOptions::new()
@@ -346,7 +355,10 @@ pub(super) fn write_private(path: &Path, image: &Image) -> io::Result<()> {
                 .open(path)?;
             file.write_all(bytes)?;
             file.set_permissions(fs::Permissions::from_mode(*mode))?;
-            file.sync_all()
+            if durable {
+                file.sync_all()?;
+            }
+            Ok(())
         }
         Image::Link(destination) => std::os::unix::fs::symlink(destination, path),
         Image::Absent => Ok(()),

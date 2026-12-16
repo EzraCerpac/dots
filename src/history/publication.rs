@@ -1,6 +1,7 @@
 //! The checkpoints a push adds to the destination host branch are the unit of
 //! inspection. Current enrollment cannot account for a path removed from it.
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::process::{Command, Output};
@@ -452,6 +453,7 @@ fn audit(
         let manifest = metadata(MANIFEST)?;
         cache_manifest(read, &mut manifests, manifest.oid).ok_or_else(|| unverified(MANIFEST))?;
         saved_manifests.insert(id.to_owned(), manifest.oid.to_owned());
+        let ancestry = LazyCell::new(|| read(&["rev-list", id, "--"]).ok());
         for entry in entries {
             let path = entry.path;
             let (root, _) = path.split_once('/').unwrap_or((path, ""));
@@ -461,7 +463,8 @@ fn audit(
             match (root, variant) {
                 _ if matches!(path, MARKER | MANIFEST) => continue,
                 ("config", None) => {
-                    if !config_payload(read, id, path, &mut manifests, &mut saved_manifests)
+                    let ancestors = ancestry.as_deref().ok_or_else(|| unverified(path))?;
+                    if !config_payload(read, ancestors, path, &mut manifests, &mut saved_manifests)
                         .ok_or_else(|| unverified(path))?
                     {
                         continue;
@@ -495,13 +498,12 @@ fn audit(
 // even when the outgoing manifest no longer declares that stream.
 fn config_payload(
     read: &impl Fn(&[&str]) -> Result<Vec<u8>, Fail>,
-    id: &str,
+    ancestry: &[u8],
     path: &str,
     manifests: &mut HashMap<String, Manifest>,
     saved: &mut HashMap<String, String>,
 ) -> Option<bool> {
-    let ancestry = read(&["rev-list", id, "--"]).ok()?;
-    for ancestor in line(&ancestry).split(|&b| b == b'\n') {
+    for ancestor in line(ancestry).split(|&b| b == b'\n') {
         let ancestor = parse_oid(ancestor)?;
         if !saved.contains_key(ancestor) {
             let output = read(&["ls-tree", "-z", "--full-tree", ancestor, "--", MANIFEST]).ok()?;

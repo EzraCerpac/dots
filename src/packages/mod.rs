@@ -154,7 +154,7 @@ fn absolute_request(ctx: &Ctx, path: &Path) -> Result<PathBuf, Fail> {
     }
 }
 
-fn file_request(request: &OsStr) -> bool {
+pub(crate) fn file_request(request: &OsStr) -> bool {
     let bytes = request.as_encoded_bytes();
     [b"/".as_slice(), b"~/", b"./", b"../"]
         .iter()

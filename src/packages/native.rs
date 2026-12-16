@@ -45,20 +45,7 @@ pub fn split(key: &str) -> Result<(&str, &str), Fail> {
 }
 
 pub fn validate_name(manager: &str, name: &str) -> Result<(), Fail> {
-    let valid = name
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-        && name.bytes().all(|byte| match manager {
-            "mas" => byte.is_ascii_digit(),
-            "brew" | "brew-cask" => byte.is_ascii_alphanumeric() || b"_.+@/-".contains(&byte),
-            _ => byte.is_ascii_alphanumeric() || b"_.+:-".contains(&byte),
-        });
-    if !valid
-        || name
-            .split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | ".."))
-    {
+    if !crate::targets::package_name(manager, name) {
         return Err(Fail::usage(format!(
             "invalid {manager} package name {name:?}"
         )));

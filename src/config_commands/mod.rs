@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::config::{Root, selection};
 use crate::process::{Cwd, Mise, is_executable, status_code};
@@ -76,13 +76,8 @@ fn external(ctx: &Ctx, name: &str, args: &[OsString]) -> Result<u8, Fail> {
             "invalid command name '{name}'; use dots help"
         )));
     }
-    if name == "internal" {
-        return Err(Fail::usage(format!(
-            "unknown command '{name}'; use dots help"
-        )));
-    }
     let path = directory(&ctx.root).join(name);
-    if !is_executable(&path) {
+    if name == "internal" || !is_executable(&path) {
         return Err(Fail::usage(format!(
             "unknown command '{name}'; use dots help"
         )));
@@ -103,41 +98,37 @@ fn external(ctx: &Ctx, name: &str, args: &[OsString]) -> Result<u8, Fail> {
 }
 
 pub fn list(root: &Root) -> Vec<String> {
+    list_with(root, &cli::tree())
+}
+
+pub(crate) fn list_with(root: &Root, tree: &clap::Command) -> Vec<String> {
     if !root.path().join("config.toml").is_file() {
         return Vec::new();
     }
     let Ok(entries) = fs::read_dir(directory(root)) else {
         return Vec::new();
     };
-    let tree = cli::tree();
     let mut names: Vec<_> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            (valid_name(&name) && !is_builtin(&tree, &name) && is_executable(&entry.path()))
-                .then_some(name)
+            (external_name(tree, &name) && is_executable(&entry.path())).then_some(name)
         })
         .collect();
     names.sort_unstable();
     names
 }
 
-pub(crate) fn is_external(root: &Root, name: &str) -> bool {
-    valid_name(name)
-        && !is_builtin(&cli::tree(), name)
-        && is_executable(&directory(root).join(name))
+pub(crate) fn is_external(root: &Root, name: &str, tree: &clap::Command) -> bool {
+    external_name(tree, name) && is_executable(&directory(root).join(name))
 }
 
-fn is_builtin(tree: &clap::Command, name: &str) -> bool {
-    name == "help"
-        || name == "internal"
-        || tree.get_subcommands().any(|command| {
-            command.get_name() == name || command.get_all_aliases().any(|alias| alias == name)
-        })
+fn external_name(tree: &clap::Command, name: &str) -> bool {
+    valid_name(name) && name != "internal" && tree.find_subcommand(name).is_none()
 }
 
 fn directory(root: &Root) -> PathBuf {
-    root.path().join(Path::new("dots/commands"))
+    root.path().join("dots/commands")
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {

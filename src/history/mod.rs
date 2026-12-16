@@ -378,9 +378,7 @@ fn prepare_enrollment(
 }
 
 fn host(machine: &str) -> Result<String, Fail> {
-    let mut chars = machine.bytes();
-    let alnum = |c: u8| c.is_ascii_digit() || c.is_ascii_lowercase();
-    if !chars.next().is_some_and(alnum) || !chars.all(|c| alnum(c) || c == b'-') {
+    if !crate::config::valid_id(machine) {
         return Err(invalid("invalid machine ID for settings history"));
     }
     Ok(format!("host-{machine}"))

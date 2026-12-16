@@ -7,6 +7,9 @@ use toml_edit::Item;
 
 use super::Config;
 
+const INSTALL: &str = "install or update if eligible";
+const EXISTS: &str = "exists, apply if needed";
+
 pub(super) fn show(ctx: &Ctx, mut config: Config, mas: bool) -> Result<u8, Fail> {
     let selected = &config.selected.active_environments();
     let hooks = hooks::list(
@@ -47,6 +50,7 @@ pub(super) fn show(ctx: &Ctx, mut config: Config, mas: bool) -> Result<u8, Fail>
     }
 
     println!("Local declarations (before mise resolves overrides and templates):");
+    let mut summarized = false;
     for file in history::config_files(ctx.root.path(), selected, &ctx.env)? {
         if !file
             .try_exists()
@@ -68,6 +72,8 @@ pub(super) fn show(ctx: &Ctx, mut config: Config, mas: bool) -> Result<u8, Fail>
             let table = section.as_table_like().ok_or_else(|| {
                 Fail::usage(format!("{kind} declarations in {file:?} must be a table"))
             })?;
+            let routine = if kind == "Dotfile" { EXISTS } else { INSTALL };
+            let mut rows = Vec::new();
             for (name, value) in table.iter() {
                 if heading {
                     println!(
@@ -97,11 +103,34 @@ pub(super) fn show(ctx: &Ctx, mut config: Config, mas: bool) -> Result<u8, Fail>
                             "ensure absent"
                         }
                     }
-                    _ => "install or update if eligible",
+                    _ => INSTALL,
                 };
-                println!("    {kind} {name:?} · {action}");
+                rows.push((name, action));
+            }
+            let names = rows
+                .iter()
+                .filter_map(|&(name, action)| (action == routine).then_some(name));
+            let count = names.clone().count();
+            let compact = !ctx.flags.verbose && count > 6;
+            if compact {
+                let examples = names
+                    .take(3)
+                    .map(|name| format!("{name:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("    {kind} declarations: {count} routine · {routine} · e.g. {examples}");
+                summarized = true;
+            }
+            for (name, action) in rows {
+                if !compact || action != routine {
+                    println!("    {kind} {name:?} · {action}");
+                }
             }
         }
+    }
+    if summarized {
+        let flag = if mas { " --mas" } else { "" };
+        println!("All declarations: dots --verbose up --dry-run{flag}");
     }
     if mas && cfg!(target_os = "macos") {
         println!("Include eligible Mac App Store updates on macOS.");
@@ -142,7 +171,7 @@ fn dotfile(ctx: &Ctx, name: &str, value: &Item) -> &'static str {
     }
     match fs::symlink_metadata(target) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => "missing, may create",
-        Ok(_) => "exists, apply if needed",
+        Ok(_) => EXISTS,
         Err(_) => "target unknown",
     }
 }

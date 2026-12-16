@@ -499,6 +499,8 @@ On a shared `dev` branch it compares commits with the cached `origin/dev` and sa
 If a local check blocks sync, the preview gives the next action.
 It does not contact the remote, change Git state, checkpoint settings, apply dotfiles, refresh agent links or write a report.
 The preview shows package, tool and dotfile declarations in local configuration files before mise resolves overrides or templates, plus selected installer exceptions and update hooks.
+Within each file, long lists of software declarations marked “install or update if eligible” and existing dotfile targets show counts and examples.
+Use `dots --verbose up --dry-run` (with `--mas` if selected) to list every declaration.
 Incoming changes, installed versions, exact upgrades and script effects remain unknown.
 Exit 0 means the preview completed. An actual update may still fail.
 

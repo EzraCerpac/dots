@@ -153,3 +153,77 @@ fn new_up_preview_local_and_last_are_separate() {
         );
     }
 }
+
+#[test]
+fn new_up_preview_summarizes_only_routine_declarations_per_file() {
+    let world = World::new();
+    let root = world.root();
+    fs::write(
+        root.join("dots/exceptions.tsv"),
+        "laptop\texample-app\thold=brew:held\n",
+    )
+    .unwrap();
+    let mut config = String::from(
+        "[bootstrap.packages]\n'brew:held'={}\n'brew:old'={state='absent'}\n'mas:123'={state='absent'}\n",
+    );
+    for i in 1..=8 {
+        config.push_str(&format!("'brew:p{i}'={{}}\n"));
+    }
+    config.push_str("[tools]\n");
+    for i in 1..=8 {
+        config.push_str(&format!("tool{i}='private-version'\n"));
+    }
+    config.push_str("[dotfiles]\n'~/.gone'={mode='absent'}\n'relative'={}\n");
+    for i in 1..=8 {
+        fs::write(world.home().join(format!(".d{i}")), "private contents").unwrap();
+        config.push_str(&format!("'~/.d{i}'={{source='private-source'}}\n"));
+    }
+    let file = root.join("config.laptop.toml");
+    fs::write(&file, &config).unwrap();
+    let short = preview(&world, &["up", "--dry-run"]);
+    assert!(short.contains("Package \"mas:123\" · skip without --mas"));
+    assert!(
+        short
+            .lines()
+            .any(|line| line == "All declarations: dots --verbose up --dry-run")
+    );
+    let mas = preview(&world, &["up", "--dry-run", "--mas"]);
+    assert_eq!(
+        mas.matches("All declarations: dots --verbose up --dry-run --mas")
+            .count(),
+        1
+    );
+    let full = preview(&world, &["--verbose", "up", "--dry-run", "--mas"]);
+    assert!(!full.contains("All declarations:"));
+    for (kind, prefix) in [("Package", "brew:p"), ("Tool", "tool"), ("Dotfile", "~/.d")] {
+        assert!(
+            mas.contains(&format!("{kind} declarations: 8 routine ·")),
+            "{mas}"
+        );
+        for i in 1..=8 {
+            let name = format!("\"{prefix}{i}\"");
+            assert_eq!(mas.contains(&name), i <= 3);
+            assert!(full.contains(&format!("{kind} {name} ·")));
+        }
+    }
+    for output in [&short, &mas, &full] {
+        for item in [
+            "Tool \"jq\"",
+            "missing, may create",
+            "held by installer exception",
+            "brew:old\" · ensure absent",
+            "~/.gone\" · ensure absent",
+            "target unknown",
+            "Installer exception: example-app",
+            "Update hook: \"10-Greeting\"",
+        ] {
+            assert!(output.contains(item), "{item}: {output}");
+        }
+        for secret in ["private-version", "private-source", "private contents"] {
+            assert!(!output.contains(secret));
+        }
+    }
+    assert_eq!(fs::read_to_string(file).unwrap(), config);
+    assert!(!world.home().join(".config/example").exists());
+    assert!(!world.home().join(".local/state/dots").exists());
+}

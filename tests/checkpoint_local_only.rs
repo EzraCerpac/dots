@@ -380,6 +380,19 @@ fn new_checkpoint_skips_after_native_install_records_trust() {
     // This offline fixture exercises native trust, independent of release downloads.
     install.env("MISE_DISABLE_TOOLS", "age,gitleaks,github:EzraCerpac/dots");
     success(install.current_dir(&root).arg("install").output().unwrap());
+    // Newer mise can install global tools without persisting an implicit trust record.
+    if !trust.exists() {
+        checkpoint("empty");
+        let mut grant = f.world.command(&mise);
+        fresh(&mut grant);
+        success(
+            grant
+                .arg("trust")
+                .arg(root.join("config.toml"))
+                .output()
+                .unwrap(),
+        );
+    }
     let records: Vec<_> = fs::read_dir(&trust)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -424,6 +437,19 @@ fn new_checkpoint_skips_after_native_install_records_trust() {
     checkpoint("blocked");
     fs::write(config, original).unwrap();
 
+    // Exercise both native ID formats regardless of which version is installed.
+    for (length, expected) in [
+        (16, "empty"),
+        (17, "blocked"),
+        (63, "blocked"),
+        (64, "empty"),
+        (65, "blocked"),
+    ] {
+        let marker = trust.join(format!("project-{}.hash", "a".repeat(length)));
+        fs::write(&marker, &hash).unwrap();
+        checkpoint(expected);
+        fs::remove_file(marker).unwrap();
+    }
     for uncertain in [
         trust.join("unsupported.hash"),
         state.join("vars.toml"),

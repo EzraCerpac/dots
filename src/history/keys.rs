@@ -231,11 +231,27 @@ pub(super) fn check_recipients(
 }
 
 pub(super) fn recipient_shape(key: &str) -> bool {
-    key.len() == 62
+    // age 1.4 defaults to hybrid recipients. Leave checksum and key validation to age.
+    let length = if key.starts_with("age1pq1") { 1959 } else { 62 };
+    key.len() == length
         && key.starts_with("age1")
         && key[4..]
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+#[test]
+fn recipient_shape_limits_classic_and_hybrid_keys() {
+    let classic = format!("age1{}", "q".repeat(58));
+    let hybrid = format!("age1pq1{}", "q".repeat(1952));
+    assert!(recipient_shape(&classic));
+    assert!(recipient_shape(&hybrid));
+    assert!(!recipient_shape(&classic[..61]));
+    assert!(!recipient_shape(&hybrid[..62]));
+    assert!(!recipient_shape(&hybrid[..1958]));
+    assert!(!recipient_shape(&hybrid.replace("pq1", "qq1")));
+    assert!(!recipient_shape(&format!("{hybrid}q")));
+    assert!(!recipient_shape(&format!("{}Q", &hybrid[..1958])));
 }
 
 fn path_text(path: &Path) -> Result<&str, Fail> {

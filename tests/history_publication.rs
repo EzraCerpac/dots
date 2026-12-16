@@ -903,7 +903,9 @@ fn new_unscoped_config_retains_tracked_provenance_from_a_published_merge_parent(
     )
     .unwrap_err();
     assert!(
-        refusal.diagnostic.contains(path) && refusal.diagnostic.contains(&merge),
+        refusal.diagnostic.contains(&format!(
+            "plaintext or invalid encrypted payload at {path:?} in checkpoint {merge}"
+        )),
         "{refusal}"
     );
     assert_eq!(walks.into_inner(), [independent, merge]);

@@ -20,7 +20,7 @@ pub(super) fn with_published(
     let Some(published) = published else {
         return Ok((local.into(), Vec::new()));
     };
-    if scratch.git.ancestor(published, local)? {
+    if published == local || scratch.git.ancestor(published, local)? {
         return Ok((local.into(), Vec::new()));
     }
     if scratch.git.ancestor(local, published)? {

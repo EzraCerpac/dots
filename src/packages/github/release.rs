@@ -383,99 +383,56 @@ fn score(name: &str, platform: Platform) -> Option<u8> {
         .to_ascii_lowercase()
         .replace("x86_64", "amd64")
         .replace("x86-64", "amd64");
-    let words: Vec<_> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-    let has = |names: &[&str]| names.iter().any(|token| words.contains(token));
-    let os_families: &[(&str, &[&str])] = &[
-        ("macos", &["macos", "darwin", "osx", "mac"]),
-        (
-            "linux",
-            &[
-                "linux",
-                "ubuntu",
-                "debian",
-                "alpine",
-                "fedora",
-                "centos",
-                "rhel",
-                "archlinux",
-                "opensuse",
-                "suse",
-                "nixos",
-                "gentoo",
-                "rockylinux",
-                "almalinux",
-            ],
-        ),
-        ("windows", &["windows", "win", "win32", "win64"]),
-        ("freebsd", &["freebsd"]),
-        ("netbsd", &["netbsd"]),
-        ("openbsd", &["openbsd"]),
-        ("android", &["android"]),
-    ];
-    let arch_families: &[(&str, &[&str])] = &[
-        ("aarch64", &["aarch64", "arm64"]),
-        ("x86_64", &["amd64", "x64"]),
-        (
-            "arm",
-            &["arm", "armv6", "armv6l", "armv7", "armv7l", "armhf"],
-        ),
-        ("x86", &["x86", "i386", "i486", "i586", "i686", "386"]),
-        (
-            "other",
-            &[
-                "riscv64",
-                "ppc64",
-                "ppc64le",
-                "powerpc64",
-                "powerpc64le",
-                "s390x",
-                "loongarch64",
-                "loong64",
-                "mips",
-                "mipsel",
-                "mipsle",
-                "mips64",
-                "mips64el",
-                "mips64le",
-                "sparc",
-                "sparc64",
-            ],
-        ),
-    ];
-    if has(&[
-        "source",
-        "sources",
-        "checksum",
-        "checksums",
-        "sha256",
-        "sha512",
-        "debug",
-        "symbols",
-        "sbom",
-        "intoto",
-        "provenance",
-    ]) || [".sig", ".asc", ".exe"]
+    if [".sig", ".asc", ".exe"]
         .iter()
         .any(|suffix| name.ends_with(suffix))
-        || os_families
-            .iter()
-            .any(|(os, tokens)| *os != platform.os && has(tokens))
     {
         return None;
     }
-    let native_arch = arch_families
-        .iter()
-        .any(|(arch, tokens)| *arch == platform.arch && has(tokens));
-    if arch_families.iter().any(|(arch, tokens)| {
-        *arch != platform.arch
-            && has(tokens)
-            && !(has(&["universal"]) && matches!(*arch, "x86_64" | "aarch64"))
-    }) {
+
+    enum Family<'a> {
+        Os(&'a str),
+        Arch(&'a str),
+    }
+    use Family::{Arch, Os};
+
+    let mut native_os = false;
+    let mut native_arch = false;
+    let mut universal = false;
+    let mut needs_universal = false;
+    for word in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let family = match word {
+            "source" | "sources" | "checksum" | "checksums" | "sha256" | "sha512" | "debug"
+            | "symbols" | "sbom" | "intoto" | "provenance" => return None,
+            "universal" => {
+                universal = true;
+                continue;
+            }
+            "macos" | "darwin" | "osx" | "mac" => Os("macos"),
+            "linux" | "ubuntu" | "debian" | "alpine" | "fedora" | "centos" | "rhel"
+            | "archlinux" | "opensuse" | "suse" | "nixos" | "gentoo" | "rockylinux"
+            | "almalinux" => Os("linux"),
+            "windows" | "win" | "win32" | "win64" => Os("windows"),
+            "freebsd" | "netbsd" | "openbsd" | "android" => Os(word),
+            "aarch64" | "arm64" => Arch("aarch64"),
+            "amd64" | "x64" => Arch("x86_64"),
+            "arm" | "armv6" | "armv6l" | "armv7" | "armv7l" | "armhf" => Arch("arm"),
+            "x86" | "i386" | "i486" | "i586" | "i686" | "386" => Arch("x86"),
+            "riscv64" | "ppc64" | "ppc64le" | "powerpc64" | "powerpc64le" | "s390x"
+            | "loongarch64" | "loong64" | "mips" | "mipsel" | "mipsle" | "mips64" | "mips64el"
+            | "mips64le" | "sparc" | "sparc64" => Arch("other"),
+            _ => continue,
+        };
+        match family {
+            Os(os) if os == platform.os => native_os = true,
+            Arch(arch) if arch == platform.arch => native_arch = true,
+            Arch("x86_64" | "aarch64") => needs_universal = true,
+            _ => return None,
+        }
+    }
+    if needs_universal && !universal {
         return None;
     }
-    let native_os = os_families
-        .iter()
-        .any(|(os, tokens)| *os == platform.os && has(tokens));
     Some(20 * u8::from(native_os) + 10 * u8::from(native_arch))
 }
 
@@ -551,6 +508,15 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn universal_only_allows_extra_x64_and_arm64_tokens() {
+        assert_eq!(score("mac-x64-arm64-universal.zip", MAC), Some(30));
+        assert_eq!(score("universal-x86_64-darwin.zip", MAC), Some(20));
+        assert_eq!(score("mac-x64-arm64.zip", MAC), None);
+        assert_eq!(score("mac-armhf-universal.zip", MAC), None);
+        assert_eq!(score("mac-linux-universal.zip", MAC), None);
     }
 
     #[test]

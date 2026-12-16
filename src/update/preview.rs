@@ -28,6 +28,7 @@ pub(super) fn show(ctx: &Ctx, mut config: Config, mas: bool) -> Result<u8, Fail>
         println!("  Next: {}", issue.next);
     } else if source.branch.is_empty() {
         println!("Sync would defer: configuration is outside a Git checkout.");
+        println!("  Next: {}", sync::GUIDE);
     } else if source.origin.is_none() {
         println!("Sync: skipped (local only). Apply dotfiles locally.");
     } else {

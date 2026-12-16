@@ -394,7 +394,9 @@ pub(crate) fn mise_version(run: &Run<'_>) -> Result<Output, Fail> {
     let ctx = run.ctx();
     let binary = mise_binary(&ctx.env)?;
     let file = version_key(&binary)?;
-    let mut command = ctx.command_with_profile(&binary, Cwd::Caller, "".as_ref())?;
+    let mut command = ctx
+        .command_with_profile(&binary, Cwd::Caller, "".as_ref())
+        .map_err(|error| Fail::usage(error.diagnostic))?;
     command.env_remove("MISE_LOG_FILE").arg("--version");
     let output = run
         .probe(command)

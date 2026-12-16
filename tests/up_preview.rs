@@ -120,6 +120,11 @@ fn new_up_preview_local_and_last_are_separate() {
         "[vars]\ndots_profiles='laptop server'\n[dotfiles]\n'~/.retired'={mode='absent'}\n[bootstrap.packages]\n'mas:123'={state='absent'}\n",
     )
     .unwrap();
+    let outside = preview(&world, &["up", "--dry-run"]);
+    assert!(
+        outside.contains("Next: Use a plain Git dev checkout"),
+        "{outside}"
+    );
     git(&world, &["init", "-b", "main"]);
     git(&world, &["add", "."]);
     git(&world, &["commit", "-m", "fixture"]);

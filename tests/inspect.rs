@@ -164,6 +164,20 @@ fn new_status_prints_version_and_links_before_an_unusable_mise_diagnostic() {
 }
 
 #[test]
+fn new_status_reports_an_unavailable_child_directory_as_startup_failure() {
+    let world = World::new();
+    minimal(&world, "");
+    let result = output(
+        with_mise(&world)
+            .env("TMPDIR", world.root().join("config.toml"))
+            .arg("status"),
+        2,
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("children's PATH"));
+    assert_eq!(read_report(&world)["status"], 2);
+}
+
+#[test]
 fn new_status_keeps_an_invalid_selected_profile_in_the_startup_report() {
     let world = World::new();
     minimal(&world, "");

@@ -54,6 +54,10 @@ pub(super) fn package(key: &str) -> bool {
     let Some((manager, name)) = key.split_once(':') else {
         return false;
     };
+    package_name(manager, name)
+}
+
+pub(crate) fn package_name(manager: &str, name: &str) -> bool {
     if !starts_with_alnum(name) {
         return false;
     }

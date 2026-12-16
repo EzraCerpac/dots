@@ -3,14 +3,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use clap::{Arg, ArgAction, Command, ValueHint};
-use unicode_general_category::{GeneralCategory, get_general_category};
 
 use super::{Candidate, Cursor, Quote, Response, Word};
 use crate::{
     cli,
     config::{Root, passive},
     config_commands, report,
-    targets::{Scope, Targets},
+    targets::{Scope, Targets, safe_text},
 };
 
 const GITHUB_RELEASE_PREFIX: &str = "https://github.com/";
@@ -86,7 +85,7 @@ pub(super) fn complete(
             if state.seen.is_empty()
                 && let Some(root) = root
             {
-                for name in config_commands::list(root) {
+                for name in config_commands::list_with(root, &tree) {
                     push_match(&mut result, prefix, &name, "Configuration command", true);
                 }
             }
@@ -625,23 +624,6 @@ fn push_value(
 
 fn title(text: &str) -> String {
     text.lines().next().unwrap_or_default().trim().to_owned()
-}
-
-fn safe_text(text: &str) -> bool {
-    text.chars().all(|ch| {
-        ch == ' '
-            || !matches!(
-                get_general_category(ch),
-                GeneralCategory::Control
-                    | GeneralCategory::Format
-                    | GeneralCategory::LineSeparator
-                    | GeneralCategory::ParagraphSeparator
-                    | GeneralCategory::PrivateUse
-                    | GeneralCategory::SpaceSeparator
-                    | GeneralCategory::Surrogate
-                    | GeneralCategory::Unassigned
-            )
-    })
 }
 
 fn values(mut result: Vec<Candidate>) -> Response {

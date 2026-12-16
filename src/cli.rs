@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::Path;
 
@@ -93,9 +93,7 @@ fn scopes(
 }
 
 fn machine_id(id: &str) -> Result<String, &'static str> {
-    let mut bytes = id.bytes();
-    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    if bytes.next().is_some_and(alnum) && bytes.all(|b| alnum(b) || b == b'-') {
+    if crate::config::valid_id(id) {
         Ok(id.to_owned())
     } else {
         Err("use lowercase letters, digits and -")
@@ -130,6 +128,16 @@ fn pass_through(name: &'static str, about: &'static str) -> Command {
     )
 }
 
+pub(crate) fn report_value(command: crate::report::Command) -> PossibleValue {
+    use crate::report::Command::{Remove, Up};
+    let value = PossibleValue::new(command.name());
+    match command {
+        Up => value.alias("update"),
+        Remove => value.alias("uninstall"),
+        _ => value,
+    }
+}
+
 pub fn tree() -> Command {
     globals(Command::new("dots"))
         .about("dots keeps your machines in the state your mise configuration declares.")
@@ -152,15 +160,7 @@ pub fn tree() -> Command {
             )))
         .subcommand(sub("reports", "List saved reports")
             .after_help("Use dots --verbose reports [COMMAND] for change counts and next actions.")
-            .arg(Arg::new("COMMAND").value_parser(PossibleValuesParser::new(crate::report::Command::ALL.map(|command| {
-                use crate::report::Command::{Remove, Up};
-                let value = PossibleValue::new(command.name());
-                match command {
-                    Up => value.alias("update"),
-                    Remove => value.alias("uninstall"),
-                    _ => value,
-                }
-            })))))
+            .arg(Arg::new("COMMAND").value_parser(PossibleValuesParser::new(crate::report::Command::ALL.map(report_value)))))
         .subcommand(sub("status", "Show this machine's state and what needs attention")
             .after_help("Use dots --verbose status for program versions and the full inventory."))
         .subcommand(globals(sub("up", "Checkpoint settings, apply configuration, and update packages, tools, hooks and mise"))
@@ -427,14 +427,11 @@ fn display_conflict() -> Fail {
     Fail::usage("--plain and --verbose cannot be combined; use dots help")
 }
 
-fn print_help() -> Result<u8, Fail> {
+fn print_help(grammar: &Command) -> Result<u8, Fail> {
     let mut output = HELP.to_owned();
     // Config discovery is optional for help, and never evaluates configuration.
     if let Ok(ctx) = context(Flags::default()) {
-        let grammar = tree();
-        let mut commands = config_commands::list(&ctx.root);
-        commands.retain(|name| grammar.find_subcommand(name).is_none() && name != "__complete");
-        commands.sort_unstable();
+        let commands = config_commands::list_with(&ctx.root, grammar);
         if !commands.is_empty() {
             output.push_str(&format!(
                 "\nConfiguration commands ({}):\n",
@@ -498,13 +495,6 @@ fn command_index(argv: &[OsString]) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-fn is_file_request(request: &OsStr) -> bool {
-    let bytes = request.as_encoded_bytes();
-    [b"/".as_slice(), b"~/", b"./", b"../"]
-        .iter()
-        .any(|prefix| bytes.starts_with(prefix))
-}
-
 fn validate_requests(name: &str, args: &ArgMatches) -> Result<(), Fail> {
     if name == "add" && args.contains_id("asset") {
         let requests = args
@@ -526,7 +516,7 @@ fn validate_requests(name: &str, args: &ArgMatches) -> Result<(), Fail> {
         let mut targets = args
             .get_many::<OsString>("TARGET")
             .expect("required by grammar");
-        if targets.any(|target| is_file_request(target)) {
+        if targets.any(|target| packages::file_request(target)) {
             return Err(Fail::usage(
                 "--keep-installed cannot be used with a file request; use dots help",
             ));
@@ -580,7 +570,6 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
         return bootstrap::check_profile(&root, profile);
     }
 
-    let grammar = tree();
     let index = command_index(&argv);
     let word = index.map(|index| &argv[index]);
     // Clap treats a word such as -hello as a short-option cluster starting with -h.
@@ -593,21 +582,22 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
             "unexpected '--' before the command; use dots help",
         ));
     }
-    let known = spelling.and_then(|word| grammar.find_subcommand(word));
-    let pass_through = known.is_some_and(|c| matches!(c.get_name(), "test" | "mise"));
-    let parsed = if pass_through {
-        let index = index.expect("known command");
-        // Preserve the original tail, including a literal --.
-        grammar.clone().try_get_matches_from(&argv[..=index])
-    } else {
-        grammar.clone().try_get_matches_from(&argv)
+    // Preserve the original tail, including a literal --.
+    let input = match spelling {
+        Some("test" | "mise") => &argv[..=index.expect("command index")],
+        _ => &argv[..],
     };
+    let mut grammar = tree();
+    let parsed = grammar.try_get_matches_from_mut(input);
+    let known = spelling
+        .and_then(|word| grammar.find_subcommand(word))
+        .map(Command::get_name);
     let matches = match parsed {
         Ok(matches) => matches,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
             if let Some(index) = index {
                 let before = argv[1..index].iter();
-                let after = if known.is_some_and(|command| command.get_name() == "up") {
+                let after = if known == Some("up") {
                     &argv[index + 1..]
                 } else {
                     &[]
@@ -624,16 +614,15 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
                 }
             }
             if known.is_none() {
-                return print_help();
+                return print_help(&grammar);
             }
-            let preview = known.is_some_and(|c| c.get_name() == "up")
-                && argv.iter().any(|arg| arg == "--dry-run");
-            if !preview && !matches!(known.map(Command::get_name), Some("completions")) {
+            let preview = known == Some("up") && argv.iter().any(|arg| arg == "--dry-run");
+            if !preview && known != Some("completions") {
                 let _ = context(Flags::default());
             }
             return print(&error.to_string());
         }
-        Err(error) => return Err(parse_error(&error, known.map(Command::get_name))),
+        Err(error) => return Err(parse_error(&error, known)),
     };
     let command = matches.subcommand();
     let flags = display_flags(flags(&matches), command)?;
@@ -650,12 +639,9 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
         return print(&format!("{version}\n"));
     }
 
-    let Some((name, args)) = command else {
-        return print_help();
+    let Some((name, args)) = command.filter(|(name, _)| *name != "help") else {
+        return print_help(&grammar);
     };
-    if name == "help" {
-        return print_help();
-    }
     if name == "completions" {
         let shell = match args.get_one::<String>("SHELL").map(String::as_str) {
             Some("bash") => Shell::Bash,
@@ -673,7 +659,7 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
     }
     if known.is_none() {
         let ctx = context(flags)?;
-        if config_commands::is_external(&ctx.root, name) {
+        if config_commands::is_external(&ctx.root, name, &grammar) {
             if flags != Flags::default() {
                 return Err(Fail::usage(
                     "global flags apply only to built-in commands; use dots help",

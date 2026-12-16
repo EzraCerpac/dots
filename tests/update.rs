@@ -1134,6 +1134,13 @@ done
 
 fn cancel_blocked_update(fixture: &Fixture, args: &[&str], marker: &str, detached: bool) -> Value {
     make_update_workers_releasable(fixture);
+    let report = cancel_blocked_command(fixture, args, marker, detached);
+    assert_eq!(fixture.calls().matches("checkpoint inventory").count(), 1);
+    assert!(!fixture.calls().contains("self-update"));
+    report
+}
+
+fn cancel_blocked_command(fixture: &Fixture, args: &[&str], marker: &str, detached: bool) -> Value {
     let mut run = RunningUpdate::spawn(fixture, fixture.command().args(args));
     let marker = fixture.world.root().join(marker);
     let mut session = None;
@@ -1184,8 +1191,6 @@ fn cancel_blocked_update(fixture: &Fixture, args: &[&str], marker: &str, detache
 
     let report = fixture.read_report();
     assert_eq!(report["cancelled"], true);
-    assert_eq!(fixture.calls().matches("checkpoint inventory").count(), 1);
-    assert!(!fixture.calls().contains("self-update"));
     report
 }
 
@@ -1367,4 +1372,89 @@ fn new_cancel_reaps_the_detached_app_store_worker_before_later_stages() {
     assert_eq!(store["alongside"], true);
     assert_eq!(store["outcome"], "cancelled");
     assert!(!fixture.world.root().join("authorization-prompt").exists());
+}
+
+#[test]
+fn new_update_reuses_only_adjacent_package_and_tool_snapshots() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "config.toml",
+        "[vars]\ndots_profiles='laptop'\n[bootstrap.packages]\n'apt:sample'='latest'\n",
+    );
+    let mut pkg = declared_fixture_package("sample");
+    for (file, version) in [
+        ("packages.json", ""),
+        ("applied.json", "1"),
+        ("upgraded.json", "2"),
+    ] {
+        pkg["installed_version"] = version.into();
+        if !version.is_empty() {
+            pkg["state"] = "installed".into();
+        }
+        fixture.write(
+            file,
+            &serde_json::json!({"apt":{"available":true,"packages":[pkg]}}).to_string(),
+        );
+    }
+    fixture.write("tools-after.json", r#"{"fixed":[{"active":true,"installed":true,"version":"abc","requested_version":"rev:abc"}]}"#);
+    fixture.write("fail-version", "");
+    assert_eq!(
+        changes(&fixture.run(0)),
+        [
+            ("apt:sample", "1", "2"),
+            ("apt:sample", "not installed", "1"),
+            ("fixed", "not installed", "abc"),
+        ]
+    );
+    let probes = fs::read_to_string(fixture.world.root().join("package-status-scopes")).unwrap();
+    assert_eq!(
+        probes.lines().collect::<Vec<_>>(),
+        ["", "apt", "apt", "apt"]
+    );
+    let calls = fixture.calls();
+    assert_eq!(calls.lines().filter(|line| *line == "tool list").count(), 3);
+    assert!(
+        calls.contains("upgrade --no-prune --exclude fixed"),
+        "{calls}"
+    );
+}
+
+#[test]
+fn new_cancel_status_reaps_all_concurrent_inventory_probes() {
+    let fixture = Fixture::new();
+    make_update_workers_releasable(&fixture);
+    fixture.executable(
+        &fixture.bin.join("mise"),
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    --version) echo 2026.11.9; exit ;;
+    'which ruby') exit 1 ;;
+    'bootstrap packages status --json') name=packages ;;
+    'ls --current --json') name=tools ;;
+    'bootstrap dotfiles status --json') name=files ;;
+    *) exit 92 ;;
+esac
+echo "$$" > "$name.pid"
+if [ "$name" = tools ]; then
+    until [ -s packages.pid ] && [ -s files.pid ]; do
+        [ ! -e "$HOME/release-update" ] || exit
+        /bin/sleep 0.02
+    done
+    echo "$$ $(cat packages.pid) $(cat files.pid)" > ready
+fi
+exec "$HOME/fixture-bin/block-update"
+"#,
+    );
+    let report = cancel_blocked_command(&fixture, &["status"], "ready", false);
+    assert_eq!(report["command"], "status");
+    let stages = report["stages"].as_array().unwrap();
+    for label in ["Packages", "Tools", "Dotfiles and history"] {
+        assert!(
+            stages
+                .iter()
+                .any(|stage| stage["label"] == label && stage["outcome"] == "cancelled"),
+            "{report}"
+        );
+    }
 }

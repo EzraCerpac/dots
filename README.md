@@ -22,7 +22,8 @@ dots sync                              # scan and share your edits, take the oth
 ```
 
 `dots status` shows local edits and compares commits with the last known `origin/dev` without fetching.
-Use `dots --verbose status` for the full list of programs, packages, tools and files.
+It checks packages, tools, dotfiles and Git in parallel and shows up to three items needing attention per group.
+Use `dots --verbose status` for every item and program version.
 
 ## Install
 
@@ -148,9 +149,11 @@ Machine-local files stay out of the repository, and encrypted settings history l
   It prints each step and ends with anything that needs attention and what to run next.
   It applies your declared dotfiles too: through sync when there is a remote, directly in local-only mode.
   It never removes undeclared software, restarts services or updates project dependencies.
-  Run `dots up --dry-run` first to see local edits sync may share, declared software and dotfiles, and the scripts selected for this machine.
+  Run `dots up --dry-run` first to see local edits and unpushed commits sync may share, declared software and dotfiles, and the scripts selected for this machine.
   It stays offline and makes no changes. Incoming edits, exact upgrades and script effects remain unknown.
   To preview or apply on their own, run `dots mise bootstrap plan` or `dots mise bootstrap dotfiles apply TARGET`.
+- **`dots --verbose reports up`** shows recent updates with change counts and next actions.
+  Use `dots up --last` for the full summary of the latest update, including any captured error tails and log locations.
 - **`dots add`** installs software and records it, or adopts a file.
   It writes to this machine's profile unless you pass `--base` for every machine or `--profile P` for another profile.
   A path starting with `/`, `~/`, `./` or `../` is a file: it moves into the configuration's `dotfiles/` and a link takes its place.

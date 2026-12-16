@@ -123,7 +123,7 @@ fn stage_label(stage: &Stage) -> impl fmt::Display {
     fmt::from_fn(move |f| write!(f, "{label}{alongside}"))
 }
 
-fn terminal_text(value: &str) -> impl fmt::Display {
+pub(super) fn terminal_text(value: &str) -> impl fmt::Display {
     fmt::from_fn(move |f| {
         use fmt::Write as _;
 

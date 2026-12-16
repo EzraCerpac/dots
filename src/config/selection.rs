@@ -39,11 +39,18 @@ impl Selection {
 }
 
 pub fn read(root: &Root, env: &Env) -> Result<Selection, Fail> {
-    let profiles = passive::profiles(root)?;
-    let mut selected = persisted(root, &profiles)?;
+    read_with_profiles(root, env, &passive::profiles(root)?)
+}
+
+pub(crate) fn read_with_profiles(
+    root: &Root,
+    env: &Env,
+    profiles: &[String],
+) -> Result<Selection, Fail> {
+    let mut selected = persisted(root, profiles)?;
     if let Some(profile) = env.get("SETUP_PROFILE") {
         let profile = profile.to_string_lossy();
-        check_profile(&profiles, &profile, Some("SETUP_PROFILE"))?;
+        check_profile(profiles, &profile, Some("SETUP_PROFILE"))?;
         selected.profile = Some(profile.into_owned());
     }
     if let Some(machine) = env.get("SETUP_MACHINE_ID") {

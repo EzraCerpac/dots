@@ -4,7 +4,7 @@ Usage: dots [--plain | --verbose] [COMMAND [ARGS...]]
        dots COMMAND --help
 
 Inspect:
-  status                Show programs, profile and this machine's state
+  status                Show what needs attention on this machine
   reports [COMMAND]     List saved reports
   sync --last           Replay the latest sync receipt
   up --last             Print the last update report
@@ -43,7 +43,7 @@ Program:
 
 Global flags for built-in commands, before COMMAND or after up/update:
   --plain               Print concise progress lines
-  --verbose             Show full output of every step
+  --verbose             Show the full inventory, report details or step output
 --plain and --verbose exclude each other.
 
 Aliases: update is up, uninstall is remove.

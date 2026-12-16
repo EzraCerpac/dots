@@ -26,11 +26,13 @@ The commands below only look at the configuration or preview a change.
 A few keep a private report, and most may refresh agent skill links. `dots up --dry-run` does neither.
 
 ```sh
-dots status                     # programs, profile, source, packages, tools, dotfiles, history, skill links
+dots status                     # machine state and what needs attention
+dots --verbose status           # full inventory and program versions
+dots --verbose reports up       # recent updates, change counts and next actions
 dots mise bootstrap plan        # mise's bootstrap plan for this machine
 dots sync --last                # the latest sync receipt, without network or mise
 dots up --last                  # the last dots up report
-dots up --dry-run               # local edits, declarations and selected hooks, offline
+dots up --dry-run               # edits, unpushed commits, declarations and selected hooks, offline
 dots remove --dry-run TARGET    # what removing TARGET would do
 ```
 

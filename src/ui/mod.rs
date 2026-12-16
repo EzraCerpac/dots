@@ -1,4 +1,5 @@
 mod reports;
+pub(crate) use reports::needs_terminal_escape;
 
 use std::io;
 
@@ -16,7 +17,12 @@ pub fn reports(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
             .find(|command| command.name() == name)
             .expect("report command accepted by the CLI")
     });
-    reports::list(&ctx.env, command, &mut io::stdout().lock())
+    reports::list(
+        &ctx.env,
+        command,
+        ctx.flags.verbose,
+        &mut io::stdout().lock(),
+    )
 }
 
 pub fn last(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
@@ -24,20 +30,12 @@ pub fn last(ctx: &Ctx, _args: &Args) -> Result<u8, Fail> {
     use std::io;
 
     let read_error = |error| Fail::new(1, format!("could not read saved update report: {error}"));
-    let entries = report::list(&ctx.env, Some(Command::Up)).map_err(read_error)?;
-    for entry in entries {
-        let report = match report::load(&ctx.env, &entry.id) {
-            Ok(report) => report,
-            // A completed report can be pruned between the two reads.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(read_error(error)),
-        };
-        transcript::write_report(&mut io::stdout().lock(), &report, true).map_err(|error| {
-            Fail::new(1, format!("could not write saved update report: {error}"))
-        })?;
-        return Ok(report.status);
-    }
-    Err(Fail::new(1, "no completed update report is available yet"))
+    let report = report::latest(&ctx.env, Command::Up)
+        .map_err(read_error)?
+        .ok_or_else(|| Fail::new(1, "no completed update report is available yet"))?;
+    transcript::write_report(&mut io::stdout().lock(), &report, true)
+        .map_err(|error| Fail::new(1, format!("could not write saved update report: {error}")))?;
+    Ok(report.status)
 }
 
 pub mod transcript;

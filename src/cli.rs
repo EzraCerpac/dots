@@ -151,6 +151,7 @@ pub fn tree() -> Command {
                 "Homebrew installs the scripts in its standard completion locations."
             )))
         .subcommand(sub("reports", "List saved reports")
+            .after_help("Use dots --verbose reports [COMMAND] for change counts and next actions.")
             .arg(Arg::new("COMMAND").value_parser(PossibleValuesParser::new(crate::report::Command::ALL.map(|command| {
                 use crate::report::Command::{Remove, Up};
                 let value = PossibleValue::new(command.name());
@@ -160,7 +161,8 @@ pub fn tree() -> Command {
                     _ => value,
                 }
             })))))
-        .subcommand(sub("status", "Show programs, profile and this machine's state"))
+        .subcommand(sub("status", "Show this machine's state and what needs attention")
+            .after_help("Use dots --verbose status for program versions and the full inventory."))
         .subcommand(globals(sub("up", "Checkpoint settings, apply configuration, and update packages, tools, hooks and mise"))
             .visible_alias("update")
             .arg(flag("dry-run", "Preview local edits, declarations and hooks without making changes").conflicts_with("last"))

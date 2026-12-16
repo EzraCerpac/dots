@@ -29,7 +29,7 @@ pub fn up(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
     if args.get_flag("dry-run") {
         return preview::show(ctx, config, mas);
     }
-    Mise::new(ctx)?;
+    Mise::with_selection(ctx, config.selected)?;
     let run = Run::begin(ctx, Sink::Report(report::Command::Up)).with_rerun(if mas {
         "dots up --mas"
     } else {
@@ -47,27 +47,29 @@ pub fn up(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
 
 struct Config {
     vars: Vars,
-    environments: String,
-    profile: String,
+    selected: selection::Selection,
     exceptions: Exceptions,
 }
 
 impl Config {
     fn read(ctx: &Ctx) -> Result<Self, Fail> {
         let vars = Vars::read(&ctx.root)?;
-        let selection = selection::read(&ctx.root, &ctx.env)?;
+        let selected = selection::read_with_profiles(&ctx.root, &ctx.env, &vars.profiles)?;
         let exceptions = Exceptions::read(&ctx.root)?;
         Ok(Self {
             vars,
-            environments: selection.active_environments(),
-            profile: selection.profile.unwrap_or_default(),
+            selected,
             exceptions,
         })
     }
 
+    fn profile(&self) -> &str {
+        self.selected.profile.as_deref().unwrap_or_default()
+    }
+
     fn reload<'a>(ctx: &'a Ctx, run: &Run<'_>) -> Result<(Self, Mise<'a>, Vec<u8>), Issue> {
         let config = Self::read(ctx).map_err(issue)?;
-        let mise = Mise::new(ctx).map_err(issue)?;
+        let mise = Mise::with_selection(ctx, config.selected.clone()).map_err(issue)?;
         let files = probe(run, mise_command(run, &mise, ["config", "ls", "--json"]))?;
         Ok((config, mise, files))
     }
@@ -122,15 +124,15 @@ fn update(run: &Run<'_>, mas: bool) {
         });
     }
 
-    let manager = tools::manager_source(ctx, run, &mise, &files);
-    let manager_before = manager
-        .as_ref()
-        .and_then(|source| tools::manager_baseline(ctx, run, &mise, source));
     let mut package_update = None;
     step(run, "Inspect declared packages", |_| {
         package_update = Some(packages::Update::inspect(ctx, run, &mise, &config, mas)?);
         Ok(Outcome::Completed)
     });
+    let manager = tools::manager_source(run, &files, package_update.as_ref());
+    let manager_before = manager
+        .as_ref()
+        .and_then(|source| tools::manager_baseline(ctx, run, &mise, source));
     let mut app_store = None;
     if let Some(packages) = &package_update
         && packages.has_managers()
@@ -168,7 +170,12 @@ fn update(run: &Run<'_>, mas: bool) {
             return None;
         }
         if !run.cancelled() {
-            match hooks::list(&ctx.root, hooks::Dir::Update, &config.vars, &config.profile) {
+            match hooks::list(
+                &ctx.root,
+                hooks::Dir::Update,
+                &config.vars,
+                config.profile(),
+            ) {
                 Ok(hooks) => {
                     for hook in hooks {
                         if run.cancelled() {

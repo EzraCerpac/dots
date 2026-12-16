@@ -101,6 +101,30 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
         })
     }
 
+    pub(super) fn declared_dots_formula(&self) -> Option<(String, bool)> {
+        let scope = &self.scope;
+        if !scope.includes("brew")
+            || !scope
+                .declared_names("brew")
+                .any(|name| name.rsplit('/').next() == Some("dots"))
+        {
+            return None;
+        }
+        let manager = scoped_status(self.run, self.mise, scope, "brew", None)
+            .ok()
+            .flatten()
+            .filter(|manager| manager.available)?;
+        let pkg = manager.packages.iter().find(|pkg| {
+            pkg.package.rsplit('/').next() == Some("dots")
+                && pkg.desired_state == "present"
+                && scope.declares("brew", &pkg.package)
+        })?;
+        Some((
+            format!("brew:{}", pkg.package),
+            pkg.state == "missing" && pkg.installed_version.is_empty(),
+        ))
+    }
+
     pub(super) fn has_managers(&self) -> bool {
         self.scope.managers().next().is_some()
     }
@@ -135,7 +159,7 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
             }
             match self.inspect_manager(name, resolved.as_ref(), None) {
                 Ok(Some((manager, _))) if manager.available && !manager.packages.is_empty() => {
-                    self.update_manager(name, &manager, mas, resolved.as_ref());
+                    self.update_manager(name, manager, mas, resolved.as_ref());
                 }
                 Err(error) => {
                     step(self.run, format!("Inspect {name} packages"), |_| Err(error));
@@ -199,25 +223,34 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
         if unresolved && self.scope.declared_names(name).next().is_none() {
             return Ok(None);
         }
-        let Some(mut status) = scoped_status(self.run, self.mise, &self.scope, name, mas)? else {
-            return Ok(None);
-        };
+        let status = scoped_status(self.run, self.mise, &self.scope, name, mas)?;
+        Ok(status.and_then(|status| self.filter_manager(name, resolved, status)))
+    }
+
+    fn filter_manager(
+        &self,
+        name: &str,
+        resolved: Option<&Status>,
+        mut status: Manager,
+    ) -> Option<(Manager, bool)> {
+        let unresolved = self.scope.has_bare() && resolved.is_none();
         let row_count = status.packages.len();
         if let Some(resolved) = resolved {
-            let Some(known) = resolved.get(name) else {
-                return Ok(None);
-            };
-            status
+            let known: BTreeSet<_> = resolved
+                .get(name)?
                 .packages
-                .retain(|pkg| known.packages.iter().any(|row| row.package == pkg.package));
+                .iter()
+                .map(|pkg| &pkg.package)
+                .collect();
+            status.packages.retain(|pkg| known.contains(&pkg.package));
         }
         let filtered = status.packages.len() != row_count;
-        Ok((!unresolved
+        (!unresolved
             || status
                 .packages
                 .iter()
                 .any(|pkg| self.scope.declares(name, &pkg.package)))
-        .then_some((status, filtered)))
+        .then_some((status, filtered))
     }
 
     fn tracked_names(
@@ -246,7 +279,7 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
         let Some(specs) = select_rows(
             packages,
             &self.config.exceptions,
-            &self.config.profile,
+            self.config.profile(),
             manager,
             filtered,
         )?
@@ -289,7 +322,7 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
                 .find(|spec| {
                     self.config
                         .exceptions
-                        .held_by_for(spec, &self.config.profile)
+                        .held_by_for(spec, self.config.profile())
                         .is_some()
                 })
             {
@@ -311,7 +344,7 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
         let eligible_declarations = self.scope.declared_names("mas").any(|name| {
             self.config
                 .exceptions
-                .held_by_for(&format!("mas:{name}"), &self.config.profile)
+                .held_by_for(&format!("mas:{name}"), self.config.profile())
                 .is_none()
         });
         if !eligible_declarations && !self.scope.has_bare() {
@@ -358,7 +391,7 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
         if self
             .config
             .exceptions
-            .held_by_for("brew:mas", &self.config.profile)
+            .held_by_for("brew:mas", self.config.profile())
             .is_some()
             || !app_store::brew_can_prepare(self.run, self.mise)?
         {
@@ -425,7 +458,7 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
     fn update_manager(
         &self,
         name: &str,
-        manager: &Manager,
+        manager: Manager,
         mas: Option<&Tool>,
         resolved: Option<&Status>,
     ) {
@@ -438,12 +471,18 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
                 return;
             }
         };
-        let tracked = self.tracked_names(name, manager, resolved.is_some());
+        let tracked = self.tracked_names(name, &manager, resolved.is_some());
+        // The initial inspection is the apply baseline. Its successful result
+        // is the upgrade baseline. Never reuse a snapshot across a failed read.
+        let mut baseline = Some((manager, false));
         for action in ["apply", "upgrade"] {
             let outcome = step(self.run, format!("{name} packages: {action}"), |id| {
-                let Some((manager, grouped_filtered)) = self
-                    .inspect_manager(name, resolved, None)?
-                    .filter(|(manager, _)| manager.available)
+                let current = match baseline.take() {
+                    Some(snapshot) => Some(snapshot),
+                    None => self.inspect_manager(name, resolved, None)?,
+                };
+                let Some((manager, grouped_filtered)) =
+                    current.filter(|(manager, _)| manager.available)
                 else {
                     return Ok(Outcome::Skipped);
                 };
@@ -484,9 +523,12 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
                     self.package_command(name, action, specs, mas),
                     policy,
                 );
-                self.record(id, name, before, tracked.as_ref(), || {
+                let after = self.record(id, name, before, tracked.as_ref(), || {
                     scoped_status(self.run, self.mise, &self.scope, name, None)
                 });
+                if action == "apply" {
+                    baseline = after.and_then(|status| self.filter_manager(name, resolved, status));
+                }
                 result.map(|()| Outcome::Completed)
             });
             if outcome != Some(Outcome::Completed) {
@@ -616,12 +658,15 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
         before: Versions,
         tracked: Option<&PackageNames>,
         read: impl FnOnce() -> Result<Option<Manager>, Issue>,
-    ) {
+    ) -> Option<Manager> {
         if self.run.cancelled() {
-            return;
+            return None;
         }
         match read().and_then(|status| available_status(name, status)) {
-            Ok(manager) => record_changes(self.run, id, before, versions(name, &manager, tracked)),
+            Ok(manager) => {
+                record_changes(self.run, id, before, versions(name, &manager, tracked));
+                return Some(manager);
+            }
             Err(error) if !self.run.cancelled() => self.run.issue(
                 id,
                 Issue::new(
@@ -634,6 +679,7 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
             ),
             Err(_) => (),
         }
+        None
     }
 }
 
@@ -704,26 +750,6 @@ fn versions(name: &str, manager: &Manager, tracked: Option<&PackageNames>) -> Ve
             )
         })
         .collect()
-}
-
-pub(super) fn declared_dots_formula(run: &Run<'_>, mise: &Mise<'_>) -> Option<(String, bool)> {
-    let scope = read_scope(run, mise).ok()?;
-    if !scope.includes("brew") {
-        return None;
-    }
-    let manager = scoped_status(run, mise, &scope, "brew", None)
-        .ok()
-        .flatten()
-        .filter(|manager| manager.available)?;
-    let pkg = manager.packages.iter().find(|pkg| {
-        pkg.package.rsplit('/').next() == Some("dots")
-            && pkg.desired_state == "present"
-            && scope.declares("brew", &pkg.package)
-    })?;
-    Some((
-        format!("brew:{}", pkg.package),
-        pkg.state == "missing" && pkg.installed_version.is_empty(),
-    ))
 }
 
 #[cfg(test)]

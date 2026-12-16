@@ -5,7 +5,7 @@ use std::io::{Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -374,19 +374,43 @@ pub(crate) fn require_mise(env: &Env) -> Result<PathBuf, Fail> {
     require_mise_with(env, None)
 }
 
-fn require_mise_with(env: &Env, run: Option<&Run<'_>>) -> Result<PathBuf, Fail> {
-    let binary = mise_binary(env)?;
+fn version_key(binary: &Path) -> Result<MiseFile, Fail> {
     let metadata = binary.metadata().map_err(|error| {
         Fail::usage(format!(
             "could not inspect mise executable {binary:?}: {error}"
         ))
     })?;
     // Follow symlinks, but recheck a replacement or in-place update.
-    let file = MiseFile {
+    Ok(MiseFile {
         device: metadata.dev(),
         inode: metadata.ino(),
         changed: (metadata.ctime(), metadata.ctime_nsec()),
-    };
+    })
+}
+
+// Status also displays the version. Run its normal, profile-free program
+// probe once and let the minimum-version check reuse that observation.
+pub(crate) fn mise_version(run: &Run<'_>) -> Result<Output, Fail> {
+    let ctx = run.ctx();
+    let binary = mise_binary(&ctx.env)?;
+    let file = version_key(&binary)?;
+    let mut command = ctx.command_with_profile(&binary, Cwd::Caller, "".as_ref())?;
+    command.env_remove("MISE_LOG_FILE").arg("--version");
+    let output = run
+        .probe(command)
+        .map_err(|_| Fail::usage("could not run mise --version"))?;
+    if output.status.success() && !run.cancelled() {
+        VERSION_CHECKS
+            .lock()
+            .expect("mise version cache poisoned")
+            .insert(file, old_version(&output));
+    }
+    Ok(output)
+}
+
+fn require_mise_with(env: &Env, run: Option<&Run<'_>>) -> Result<PathBuf, Fail> {
+    let binary = mise_binary(env)?;
+    let file = version_key(&binary)?;
     let mut checks = VERSION_CHECKS.lock().expect("mise version cache poisoned");
     let old_version = match checks.entry(file) {
         Entry::Occupied(entry) => entry.into_mut(),
@@ -427,16 +451,19 @@ fn probe_old_version(
     if run.is_some_and(Run::cancelled) {
         return Err(Fail::new(130, "mise version check was cancelled"));
     }
-    if let Ok(output) = output
-        && output.status.success()
+    Ok(output.as_ref().ok().and_then(old_version))
+}
+
+fn old_version(output: &Output) -> Option<String> {
+    if output.status.success()
         && let Ok(stdout) = std::str::from_utf8(&output.stdout)
         && let Some(found) = reported_version(stdout)
         && let Some(version) = version_number(found)
         && version < version_number(MINIMUM_MISE).expect("valid minimum_mise in install.sh")
     {
-        return Ok(Some(found.to_owned()));
+        return Some(found.to_owned());
     }
-    Ok(None)
+    None
 }
 
 pub(crate) fn quiet_probe(binary: &Path, root: &Path, scratch: &Path, env: &Env) -> Command {

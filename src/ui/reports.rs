@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io::Write;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -9,35 +9,62 @@ use nix::libc;
 use crate::report::{self, Command, Outcome, Report, Stage};
 use crate::{Env, Fail};
 
-pub(super) fn list(env: &Env, command: Option<Command>, out: &mut impl Write) -> Result<u8, Fail> {
-    let entries = report::list(env, command)
-        .map_err(|error| Fail::new(1, format!("could not list saved reports: {error}")))?;
-    for entry in entries {
-        let report = match report::load(env, &entry.id) {
-            Ok(report) => report,
-            // Retention can remove an entry between listing and loading it.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(Fail::new(
-                    1,
-                    format!("could not read saved report: {error}"),
-                ));
-            }
-        };
+pub(super) fn list(
+    env: &Env,
+    command: Option<Command>,
+    verbose: bool,
+    out: &mut impl Write,
+) -> Result<u8, Fail> {
+    let entries = report::list_with(env, command, |report| {
+        (outcome(report), verbose.then(|| details(report)))
+    })
+    .map_err(|error| Fail::new(1, format!("could not list saved reports: {error}")))?;
+    for (entry, (result, details)) in entries {
         let path = report::path(env, &entry.id)
             .map_err(|error| Fail::new(1, format!("could not locate saved report: {error}")))?;
         writeln!(
             out,
-            "dots {}  {}  {} (exit {})\n  {}",
-            report.command.name(),
-            finished_at(report.finished_at_ms),
-            outcome(&report),
-            report.status,
+            "dots {}  {}  {result} (exit {})\n  {}{}",
+            entry.command.name(),
+            finished_at(entry.finished_at_ms),
+            entry.status,
             display_path(&path),
+            details.as_deref().unwrap_or_default(),
         )
         .map_err(|error| Fail::new(1, format!("could not write saved reports: {error}")))?;
     }
     Ok(0)
+}
+
+// Keep raw diagnostics, child output and log tails in the individual report.
+fn details(report: &Report) -> String {
+    use super::transcript::terminal_text;
+    let changes: usize = report.stages.iter().map(|s| s.changes.len()).sum();
+    let mut text = format!("\n  Stages: {} · Changes: {changes}", report.stages.len());
+    let mut rerun = report.next.as_deref();
+    for stage in &report.stages {
+        let label = terminal_text(&stage.label);
+        if stage.issues.is_empty()
+            && let Some(state) = attention_disposition(stage)
+        {
+            write!(text, "\n  {label} [{state}]").unwrap();
+        }
+        for issue in &stage.issues {
+            write!(text, "\n  {label} · Next: {}", terminal_text(&issue.next)).unwrap();
+            if rerun == Some(&issue.next) {
+                rerun = None;
+            }
+        }
+    }
+    if let Some(next) = rerun {
+        let prefix = if next.starts_with("Rerun ") {
+            ""
+        } else {
+            "Rerun: "
+        };
+        write!(text, "\n  {prefix}{}", terminal_text(next)).unwrap();
+    }
+    text
 }
 
 pub(super) fn display_path(path: &Path) -> String {
@@ -58,7 +85,7 @@ pub(super) fn display_path(path: &Path) -> String {
     display
 }
 
-pub(super) fn needs_terminal_escape(ch: char) -> bool {
+pub(crate) fn needs_terminal_escape(ch: char) -> bool {
     // Line separators and bidi controls can change the presentation of adjacent text.
     ch.is_control()
         || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

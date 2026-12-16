@@ -927,6 +927,7 @@ fn run_tty_probe_fixture(test: &str, check: impl FnOnce(&Path)) {
 
     let mut child = unsafe {
         fixture_command(fixture.path(), FLAG, test)
+            .current_dir(fixture.path())
             .stdin(inner.try_clone().unwrap())
             .stdout(inner.try_clone().unwrap())
             .stderr(inner)
@@ -989,9 +990,29 @@ fn run_tty_probe_fixture(test: &str, check: impl FnOnce(&Path)) {
     }
 }
 
+fn pin_observer(ctx: &crate::Ctx, path: &Path, payload: &str) {
+    let bin = tempfile::tempdir_in(path).unwrap();
+    let program = bin.path().join("dots");
+    let script = format!("#!/bin/sh\nPATH=/usr/bin:/bin\n{payload}\n");
+    #[cfg(target_os = "macos")]
+    {
+        // First exec of a newly written script can stall before sh runs on macOS.
+        // Pin the system shell and let it read the observer argument as a script
+        // in the fixture's private working directory.
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        fs::write(path.join(terminal::OBSERVER), script).unwrap();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    ctx.root.child_bin.set(Ok(bin)).unwrap();
+}
+
 fn check_tty_probe(path: &Path, helper: bool) {
     use std::io::{Seek, SeekFrom};
-    use std::os::unix::fs::PermissionsExt;
 
     let mut ctx = fixture_context(path, false);
     let observed = path.join("observer-used");
@@ -1000,22 +1021,15 @@ fn check_tty_probe(path: &Path, helper: bool) {
         .insert("FIXTURE_TRACE".into(), observed.clone().into());
     // Model a prepared Ctx pin with a tiny observer. The test executable has
     // no observer entry point, so using current_exe here fails the handshake.
-    let bin = tempfile::tempdir_in(path).unwrap();
-    let pinned = bin.path().join("dots");
-    fs::write(
-        &pinned,
-        r#"#!/bin/sh
-PATH=/usr/bin:/bin
-printf 'ready\n' >> "$FIXTURE_TRACE"
+    pin_observer(
+        &ctx,
+        path,
+        r#"printf 'ready\n' >> "$FIXTURE_TRACE"
 printf R
 marker=$(dd bs=1 count=1 2>/dev/null)
 printf 'dd status %s, marker %s\n' "$?" "$marker" >> "$FIXTURE_TRACE"
-if [ "$marker" = F ]; then printf F; fi
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&pinned, fs::Permissions::from_mode(0o700)).unwrap();
-    ctx.root.child_bin.set(Ok(bin)).unwrap();
+if [ "$marker" = F ]; then printf F; fi"#,
+    );
 
     let supervisor = Supervisor::new(&ctx, Mode::Direct);
     assert!(

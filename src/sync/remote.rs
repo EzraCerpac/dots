@@ -110,10 +110,10 @@ impl Origin {
 }
 
 #[derive(Default)]
-struct Rewrites<'a>(Vec<(&'a str, Vec<&'a str>)>);
+pub(crate) struct Rewrites<'a>(Vec<(&'a str, Vec<&'a str>)>);
 
 impl<'a> Rewrites<'a> {
-    fn add(&mut self, base: &'a str, prefix: &'a str) {
+    pub(crate) fn add(&mut self, base: &'a str, prefix: &'a str) {
         if let Some((_, prefixes)) = self.0.iter_mut().find(|(key, _)| *key == base) {
             prefixes.push(prefix);
         } else {
@@ -121,7 +121,7 @@ impl<'a> Rewrites<'a> {
         }
     }
 
-    fn rewrite(&self, url: &str) -> Option<String> {
+    pub(crate) fn rewrite(&self, url: &str) -> Option<String> {
         // Git groups rules by replacement base, tries them in config order,
         // and keeps the first match among prefixes of equal length.
         let mut best: Option<(usize, &str, &str)> = None;
@@ -444,6 +444,23 @@ mod tests {
             checked(git.output_command(read).unwrap()).unwrap(),
             b"false\n"
         );
+    }
+
+    #[test]
+    fn rewrites_prefer_the_longest_prefix_then_the_first_base() {
+        let mut rewrites = Rewrites::default();
+        rewrites.add("first:", "https://example.invalid/");
+        rewrites.add("second:", "https://example.invalid/team/");
+        rewrites.add("first:", "https://example.invalid/team/");
+        rewrites.add("third:", "https://example.invalid/team/app/");
+        for (url, expected) in [
+            ("https://example.invalid/app", Some("first:app")),
+            ("https://example.invalid/team/dots", Some("first:dots")),
+            ("https://example.invalid/team/app/dots", Some("third:dots")),
+            ("https://elsewhere.invalid/app", None),
+        ] {
+            assert_eq!(rewrites.rewrite(url).as_deref(), expected, "{url}");
+        }
     }
 
     #[test]

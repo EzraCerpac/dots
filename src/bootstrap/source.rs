@@ -6,6 +6,7 @@ use std::process::{Command, Output};
 use crate::config::{RepoSetting, Vars};
 use crate::process::Cwd;
 use crate::run::{Outcome, Run};
+use crate::sync::Rewrites;
 use crate::{Ctx, Fail};
 
 pub(super) fn clear_git_checkout_override(command: &mut Command) {
@@ -110,7 +111,7 @@ fn check_url(url: &str, expected: &RepoSetting) -> Result<(), Fail> {
 fn push_url(url: &str, rules: &str) -> Result<Option<String>, Fail> {
     // For a literal remote URL, Git uses the longest pushInsteadOf match.
     // With no match, the effective push URL is the fetch URL we already checked.
-    let mut rewrites: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut rewrites = Rewrites::default();
     for rule in rules.split_terminator('\0') {
         let (key, prefix) = rule
             .split_once('\n')
@@ -119,23 +120,9 @@ fn push_url(url: &str, rules: &str) -> Result<Option<String>, Fail> {
             .strip_prefix("url.")
             .and_then(|key| key.strip_suffix(".pushinsteadof"))
             .ok_or_else(|| Fail::new(1, "could not parse bootstrap Git push URL rewrites"))?;
-        if let Some((_, prefixes)) = rewrites.iter_mut().find(|(seen, _)| *seen == base) {
-            prefixes.push(prefix);
-        } else {
-            rewrites.push((base, vec![prefix]));
-        }
+        rewrites.add(base, prefix);
     }
-    let mut longest = None;
-    for (base, prefixes) in rewrites {
-        for prefix in prefixes {
-            if let Some(suffix) = url.strip_prefix(prefix)
-                && longest.is_none_or(|(length, _, _)| prefix.len() > length)
-            {
-                longest = Some((prefix.len(), base, suffix));
-            }
-        }
-    }
-    Ok(longest.map(|(_, base, suffix)| format!("{base}{suffix}")))
+    Ok(rewrites.rewrite(url))
 }
 
 pub(super) struct NativeSource {

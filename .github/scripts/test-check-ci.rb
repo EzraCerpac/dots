@@ -70,7 +70,7 @@ Dir.mktmpdir do |dir|
                                           "bash", classifier)
   full_matrix = JSON.parse(File.readlines(output).find { |line| line.start_with?("matrix=") }.split("=", 2).last)
   raise "full CI still routes to the frozen oracle" if full_matrix.key?("oracle")
-  short_matrix = full_matrix.merge(full_matrix.reject { |key, _| key == "linux" }.transform_values { { "include" => [] } })
+  short_matrix = nil
 
   Dir.mktmpdir do |repo|
     git = lambda do |*args|
@@ -105,6 +105,9 @@ Dir.mktmpdir do |dir|
               "HEAD_SHA" => git.call("rev-parse", "HEAD"), "GITHUB_OUTPUT" => output }
       raise "classifier failed for #{paths.join(', ')}" unless system(env, "bash", classifier, chdir: repo)
       raise "wrong classifier route for #{paths.join(', ')}" unless File.readlines(output, chomp: true).first(2) == expected
+      if expected == %w[code=true full=false]
+        short_matrix = JSON.parse(File.readlines(output).find { |line| line.start_with?("matrix=") }.split("=", 2).last)
+      end
       puts "Classifier: #{paths.join(', ')} → #{expected.join(' ')}"
     end
   end
@@ -155,6 +158,12 @@ Dir.mktmpdir do |dir|
     end
     check.call("all selected jobs succeeded", rows, nil)
     check.call("omitted unselected jobs", rows.reject { |row| row["conclusion"] == "skipped" }, nil)
+    if code && !full
+      %w[x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin].each do |target|
+        name = "Rust tests (#{target})"
+        check.call("absent #{target} tests", rows.reject { |row| row["name"] == name }, "Missing required job: #{name}")
+      end
+    end
     next unless full && code
 
     oracle = "v0.4.0 oracle (linux-amd64)"

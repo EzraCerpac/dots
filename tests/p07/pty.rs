@@ -1,7 +1,5 @@
-#![allow(dead_code)] // A suite can use the terminal without sending input.
-
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd as _};
 use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -16,7 +14,6 @@ pub struct Pty {
     master: File,
     child: Child,
     transcript: Vec<u8>,
-    cursor: usize,
     eof: bool,
 }
 
@@ -77,33 +74,8 @@ impl Pty {
             master,
             child,
             transcript: Vec::new(),
-            cursor: 0,
             eof: false,
         }
-    }
-
-    pub fn expect(&mut self, expected: &str) {
-        let deadline = Instant::now() + TIMEOUT;
-        let expected = expected.as_bytes();
-        loop {
-            if let Some(position) = self.transcript[self.cursor..]
-                .windows(expected.len())
-                .position(|window| window == expected)
-            {
-                self.cursor += position + expected.len();
-                return;
-            }
-            assert!(
-                !self.eof && self.read_until(deadline),
-                "waiting for {:?} in terminal output:\n{}",
-                String::from_utf8_lossy(expected),
-                String::from_utf8_lossy(&self.transcript)
-            );
-        }
-    }
-
-    pub fn send(&mut self, input: &str) {
-        self.master.write_all(input.as_bytes()).unwrap();
     }
 
     pub fn finish(mut self) -> (ExitStatus, String) {

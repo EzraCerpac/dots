@@ -72,16 +72,7 @@ impl ApplyPlan {
             remap_path(path, &root, live);
         }
         let filesystem = Dir::open(Path::new("/"))?;
-        let mut observed = BTreeMap::new();
-        for target in &targets {
-            if matches!(target.mode.as_str(), "track" | "track-local") {
-                continue;
-            }
-            let path = absolute_target(run, &target.target)?;
-            if let Ok(image) = filesystem.read_path(fs_relative(&path)?) {
-                observed.insert(path, image);
-            }
-        }
+        let observed = observe_targets(run, &filesystem, &targets)?;
         Ok(Self {
             root,
             selectors,
@@ -97,6 +88,24 @@ impl ApplyPlan {
             .filter(|target| !matches!(target.mode.as_str(), "track" | "track-local"))
             .filter_map(Target::effective_source)
     }
+}
+
+fn observe_targets(
+    run: &Run<'_>,
+    filesystem: &Dir,
+    targets: &[Target],
+) -> io::Result<BTreeMap<PathBuf, Image>> {
+    let mut observed = BTreeMap::new();
+    for target in targets {
+        if matches!(target.mode.as_str(), "track" | "track-local") {
+            continue;
+        }
+        let path = absolute_target(run, &target.target)?;
+        if let Ok(image) = filesystem.read_path(fs_relative(&path)?) {
+            observed.insert(path, image);
+        }
+    }
+    Ok(observed)
 }
 
 fn remap_path(path: &mut PathBuf, overlay: &Path, live: &Path) {
@@ -470,15 +479,8 @@ impl Copies {
         let configs = Configs::read_at(run, git.root(), false)?;
         let discovered = status_at(run, git.root(), false)?;
         self.deployments = native_deployments(run)?;
-        for target in &discovered {
-            if matches!(target.mode.as_str(), "track" | "track-local") {
-                continue;
-            }
-            let path = absolute_target(run, &target.target)?;
-            if let Ok(image) = filesystem.read_path(fs_relative(&path)?) {
-                self.observed.insert(path, image);
-            }
-        }
+        self.observed
+            .extend(observe_targets(run, &filesystem, &discovered)?);
         for target in discovered {
             if target.mode != "copy" {
                 continue;
@@ -844,6 +846,9 @@ impl Copies {
         let active = status_at(run, git.root(), false)?;
         let active_configs = Configs::read_at(run, git.root(), false)?;
 
+        // What capture saw before the merge wins over what validation saw.
+        let mut observed = std::mem::take(&mut validated.apply.observed);
+        observed.append(&mut self.observed);
         let ApplyPlan {
             selectors,
             targets,
@@ -907,8 +912,6 @@ impl Copies {
             jobs.insert(path, (selected, resolved, depends));
         }
 
-        let mut observed = validated.apply.observed.clone();
-        observed.append(&mut self.observed);
         let dependencies = |names: &[&str], current: &Path| {
             names
                 .iter()

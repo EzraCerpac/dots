@@ -225,7 +225,7 @@ pub(crate) fn bounded_fixture(path: &Path, flag: &str, test: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
-const PRIVATE_DIRS: &[&str] = &[
+pub(crate) const PRIVATE_DIRS: &[&str] = &[
     "HOME",
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",

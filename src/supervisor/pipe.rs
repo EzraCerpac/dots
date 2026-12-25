@@ -332,46 +332,10 @@ fn console_cancels_when_another_writer_fills_the_pipe_after_poll() {
 
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path();
-    let env = crate::Env {
-        vars: [
-            "DOTS_ROOT",
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
-            "CODEX_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "MISE_CONFIG_DIR",
-            "MISE_SYSTEM_CONFIG_DIR",
-            "MISE_DATA_DIR",
-            "MISE_SYSTEM_DATA_DIR",
-            "MISE_STATE_DIR",
-            "MISE_CACHE_DIR",
-            "MISE_TMP_DIR",
-            "MISE_GLOBAL_CONFIG_FILE",
-            "MISE_INSTALLS_DIR",
-            "MISE_INSTALL_STORE_DIR",
-            "MISE_DOWNLOADS_DIR",
-            "MISE_PLUGINS_DIR",
-            "MISE_SHIMS_DIR",
-            "MISE_SYSTEM_INSTALLS_DIR",
-            "MISE_SYSTEM_SHIMS_DIR",
-            "MISE_SYSTEM_PLUGINS_DIRS",
-            "TMPDIR",
-            "TMP",
-            "TEMP",
-        ]
-        .into_iter()
-        .map(|key| (key.into(), path.as_os_str().into()))
-        .collect(),
-        cwd: path.to_path_buf(),
-    };
-    let ctx = crate::Ctx {
-        root: crate::config::Root::resolve(&env).unwrap(),
-        env,
-        flags: crate::Flags::default(),
-    };
+    let mut ctx = super::tests::fixture_context(path, false);
+    ctx.env
+        .vars
+        .insert("MISE_GLOBAL_CONFIG_FILE".into(), path.as_os_str().into());
     let supervisor = Supervisor::new(&ctx, super::Mode::Direct);
     let (timely, after_release) = std::thread::scope(|scope| {
         let (reader, mut writer) = io::pipe().unwrap();

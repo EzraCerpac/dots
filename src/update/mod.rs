@@ -13,7 +13,7 @@ use crate::config::{Exceptions, Vars, selection};
 use crate::history::{self, Checkpoint};
 use crate::hooks::exceptions;
 use crate::process::Mise;
-use crate::receipt::{self, Receipt};
+use crate::receipt;
 use crate::report;
 use crate::run::{Change, Issue, Outcome, Policy, Run, Sink, StageId, exit_code};
 use crate::{Args, Ctx, Fail, hooks, sync};
@@ -96,7 +96,7 @@ fn update(run: &Run<'_>, mas: bool) {
     } else {
         step(run, "Sync configuration", |id| {
             let receipt = sync::run(run, id, source, receipt::Display::Embedded);
-            Ok(record_sync_receipt(run, id, receipt))
+            Ok(sync::record(run, id, receipt))
         });
     }
 
@@ -235,23 +235,6 @@ fn checkpoint(ctx: &Ctx, run: &Run<'_>, id: StageId) -> Step {
         Checkpoint::Saved => Ok(Outcome::Completed),
         Checkpoint::NothingTracked => Ok(Outcome::Skipped),
     }
-}
-
-fn record_sync_receipt(run: &Run<'_>, id: StageId, receipt: Receipt) -> Outcome {
-    if let Some((before, after)) = receipt.adopted_revision {
-        run.change(
-            id,
-            Change {
-                item: "configuration revision".into(),
-                before,
-                after,
-            },
-        );
-    }
-    for issue in receipt.issues {
-        run.issue(id, Issue::new(issue.diagnostic, issue.next_action));
-    }
-    receipt.stage_outcome
 }
 
 fn step(
@@ -484,14 +467,14 @@ mod tests {
         let ctx = context(fixture.path());
         let run = Run::begin(&ctx, Sink::Unreported);
         let id = run.start("Sync configuration");
-        let mut receipt = Receipt::new(None, "not pushed");
+        let mut receipt = receipt::Receipt::new(None, "not pushed");
         receipt.stage_outcome = Outcome::Deferred;
         receipt.adopted_revision = Some(("a".repeat(40), "b".repeat(40)));
         receipt
             .issues
             .push(receipt::Issue::new("Shared update deferred", "dots sync"));
 
-        let outcome = record_sync_receipt(&run, id, receipt);
+        let outcome = sync::record(&run, id, receipt);
         assert_eq!(outcome, Outcome::Deferred);
         let snapshot = run.snapshot();
         assert_eq!(

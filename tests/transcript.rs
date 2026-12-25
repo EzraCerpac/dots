@@ -95,88 +95,38 @@ fn example_transcript(saved: bool) -> Vec<u8> {
     out.bytes
 }
 
-// The approved design leaves line wrapping to the terminal. These fixtures
-// use ASCII, a middle dot and an arrow, each occupying one column in the fixture.
-fn terminal_rows(bytes: &[u8], columns: usize) -> String {
-    let mut rows = String::new();
-    let mut column = 0;
-    for ch in std::str::from_utf8(bytes).unwrap().chars() {
-        assert!(ch.is_ascii() || matches!(ch, '·' | '→'));
-        if ch == '\n' {
-            column = 0;
-        } else {
-            if column == columns {
-                rows.push('\n');
-                column = 0;
-            }
-            column += 1;
-        }
-        rows.push(ch);
+// The approved design leaves line wrapping to the terminal, so long lines stay whole.
+#[test]
+fn new_scrollback_adds_only_the_footer_once_saved() {
+    let unsaved = concat!(
+        "==> App Store (alongside)\n",
+        "==> Printer setup\n",
+        "Printer name? office-laser\n",
+        "Printer setup: completed\n",
+        "App Store (alongside): deferred\n",
+        "==> dots manager\n",
+        "dots manager: completed\n",
+        "dots up: Completed with issues (exit 0)\n",
+        "    updated  driver  1.2 → 1.3\n",
+        "    installed  cartridge  2.0\n",
+        "    removed  old-driver  0.9\n",
+        "    changed  defaults\n",
+        "    changed  fonts  5 → 5\n",
+        "dots 1.0 -> 1.1, used from the next run\n",
+        "Needs attention\n",
+        "  App Store (alongside): Authorization expired\n",
+        "    Next: dots up --mas\n",
+        "    | Authorization is required\n",
+        "    | No apps were updated\n",
+        "    Log: /state/dots/app-store.log\n",
+    );
+    let saved = format!("{unsaved}Details and logs · dots up --last\n");
+    for (is_saved, expected) in [(false, unsaved), (true, &saved)] {
+        assert_eq!(
+            String::from_utf8(example_transcript(is_saved)).unwrap(),
+            expected
+        );
     }
-    rows
-}
-
-#[test]
-fn new_wide_scrollback() {
-    assert_eq!(
-        terminal_rows(&example_transcript(true), 100),
-        concat!(
-            "==> App Store (alongside)\n",
-            "==> Printer setup\n",
-            "Printer name? office-laser\n",
-            "Printer setup: completed\n",
-            "App Store (alongside): deferred\n",
-            "==> dots manager\n",
-            "dots manager: completed\n",
-            "dots up: Completed with issues (exit 0)\n",
-            "    updated  driver  1.2 → 1.3\n",
-            "    installed  cartridge  2.0\n",
-            "    removed  old-driver  0.9\n",
-            "    changed  defaults\n",
-            "    changed  fonts  5 → 5\n",
-            "dots 1.0 -> 1.1, used from the next run\n",
-            "Needs attention\n",
-            "  App Store (alongside): Authorization expired\n",
-            "    Next: dots up --mas\n",
-            "    | Authorization is required\n",
-            "    | No apps were updated\n",
-            "    Log: /state/dots/app-store.log\n",
-            "Details and logs · dots up --last\n",
-        )
-    );
-}
-
-#[test]
-fn new_narrow_scrollback() {
-    assert_eq!(
-        terminal_rows(&example_transcript(false), 32),
-        concat!(
-            "==> App Store (alongside)\n",
-            "==> Printer setup\n",
-            "Printer name? office-laser\n",
-            "Printer setup: completed\n",
-            "App Store (alongside): deferred\n",
-            "==> dots manager\n",
-            "dots manager: completed\n",
-            "dots up: Completed with issues (\n",
-            "exit 0)\n",
-            "    updated  driver  1.2 → 1.3\n",
-            "    installed  cartridge  2.0\n",
-            "    removed  old-driver  0.9\n",
-            "    changed  defaults\n",
-            "    changed  fonts  5 → 5\n",
-            "dots 1.0 -> 1.1, used from the n\n",
-            "ext run\n",
-            "Needs attention\n",
-            "  App Store (alongside): Authori\n",
-            "zation expired\n",
-            "    Next: dots up --mas\n",
-            "    | Authorization is required\n",
-            "    | No apps were updated\n",
-            "    Log: /state/dots/app-store.l\n",
-            "og\n",
-        )
-    );
 }
 
 #[test]

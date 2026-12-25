@@ -40,7 +40,7 @@ CI does this with `.github/scripts/setup-scenario-tools`, which installs pinned 
 
 These are test needs only: what the `dots` executable needs at run time is listed in [Platforms and programs](../docs/contract.md#platforms-and-programs).
 
-## Run and count cases
+## Run cases
 
 Run everything with `cargo test --locked -- --test-threads 1`, or one suite with `cargo test --locked --test SUITE`, through `mise exec` as above.
 `dots test` is something else: it runs a configuration's own `tests/run`, not these suites.
@@ -67,9 +67,6 @@ and take the mark off once that implementation lands.
 `DOTS_BIN`, set to an absolute path, chooses a different executable;
 when it is unset, Cargo provides `dots`.
 
-Every suite has an `inventory/<suite>.tsv` file whose header is
-`unchanged<TAB>new<TAB>dropped`, followed by one row of integer counts.
-Take the `unchanged_` and `new_` counts from the Cargo listing, ignored cases included.
 A case from the retired legacy suites that was dropped in translation is listed in `inventory/<suite>-dropped.tsv`,
 by its `Class.test_method` identifier and a concrete reason, under the header `legacy_case<TAB>reason`.
-The dropped count is the number of entries in that file.
+Cargo's `--list` output, ignored cases included, is the only case count.

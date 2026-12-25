@@ -629,6 +629,54 @@ fn unchanged_failed_manager_does_not_block_healthy_packages() {
 }
 
 #[test]
+fn failed_probe_matters_only_for_managers_with_assigned_packages() {
+    for assigned in [false, true] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "config.toml",
+            "[vars]\ndots_profiles = 'laptop'\n[bootstrap.packages]\nbare = 'latest'\nother = 'latest'\n",
+        );
+        let bare = declared_fixture_package("bare");
+        let other = declared_fixture_package("other");
+        fixture.write(
+            "packages.json",
+            &serde_json::json!({"unprefixed": {"available": false, "packages": [bare, other]}})
+                .to_string(),
+        );
+        let resolved = if assigned {
+            serde_json::json!({
+                "apt": {"available": true, "packages": [other]},
+                "pacman": {"available": true, "packages": [bare]}
+            })
+        } else {
+            serde_json::json!({"pacman": {"available": true, "packages": [bare, other]}})
+        };
+        fixture.write("resolved-packages.json", &resolved.to_string());
+        fixture.write("fail-apt-status", "");
+        let report = fixture.run(i32::from(assigned));
+        let calls = fixture.calls();
+        assert!(
+            calls.contains("packages apply --manager pacman --yes"),
+            "{calls}"
+        );
+        assert!(!calls.contains("packages apply --manager apt"), "{calls}");
+        let probes =
+            fs::read_to_string(fixture.world.root().join("package-status-scopes")).unwrap();
+        assert_eq!(
+            probes.lines().any(|scope| scope == "apt"),
+            assigned,
+            "{probes}"
+        );
+        assert_eq!(
+            report["stages"].as_array().unwrap().iter().any(|stage| {
+                stage["label"] == "Inspect apt packages" && stage["outcome"] == "failed"
+            }),
+            assigned
+        );
+    }
+}
+
+#[test]
 fn new_unresolved_bare_blocks_filtering_but_keeps_unfiltered_managers() {
     let fixture = Fixture::new();
     fixture.write("config.toml", "[vars]\ndots_profiles = 'laptop'\n[bootstrap.packages]\n'bare' = 'latest'\n'apt:held' = 'latest'\n'pacman:good' = 'latest'\n");

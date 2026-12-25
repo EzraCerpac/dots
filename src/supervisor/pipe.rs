@@ -67,7 +67,8 @@ fn write_output(fd: RawFd, tty: bool, bytes: &[u8]) -> io::Result<usize> {
     }
 }
 
-fn write_result(result: io::Result<usize>) -> io::Result<Option<usize>> {
+/// None means the call should be retried once the descriptor is ready.
+fn io_result(result: io::Result<usize>) -> io::Result<Option<usize>> {
     match result {
         Err(error)
             if matches!(
@@ -180,26 +181,18 @@ impl Writer {
 
     fn receive(&mut self) -> io::Result<Option<usize>> {
         let mut response = [0; 4];
-        match self.replies.read(&mut response) {
-            Ok(4) => {
+        match io_result(self.replies.read(&mut response))? {
+            Some(4) => {
                 self.pending = false;
                 let value = i32::from_ne_bytes(response);
-                write_result(if value < 0 {
+                io_result(if value < 0 {
                     Err(io::Error::from_raw_os_error(-value))
                 } else {
                     Ok(value as usize)
                 })
             }
-            Ok(_) => Err(io::Error::other("display writer closed its reply pipe")),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+            Some(_) => Err(io::Error::other("display writer closed its reply pipe")),
+            None => Ok(None),
         }
     }
 }
@@ -302,7 +295,7 @@ impl Display {
             }
         });
         if !self.pipe {
-            return write_result(write_output(
+            return io_result(write_output(
                 self.fd,
                 self.tty,
                 &bytes[..bytes.len().min(PACKET)],
@@ -464,22 +457,11 @@ impl Stream {
         let Some(input) = &mut self.input else {
             return Ok(None);
         };
-        match input.read(bytes) {
-            Ok(0) => {
-                self.input = None;
-                Ok(Some(0))
-            }
-            Ok(count) => Ok(Some(count)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+        let count = io_result(input.read(bytes))?;
+        if count == Some(0) {
+            self.input = None;
         }
+        Ok(count)
     }
 
     fn flush(&mut self, ctx: &crate::Ctx) -> io::Result<bool> {

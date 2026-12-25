@@ -31,6 +31,14 @@ pub(super) struct PendingOperation {
     pub local: bool,
 }
 
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NativeRecovery {
+    Pending,
+    UnfinishedWrites,
+    Finished,
+}
+
 impl<'a, 'ctx> Native<'a, 'ctx> {
     pub fn new(run: &'a Run<'ctx>, ctx: &'ctx Ctx) -> Self {
         Self {
@@ -176,7 +184,6 @@ impl<'a, 'ctx> Native<'a, 'ctx> {
                 }
             }
         }
-        operations.sort_unstable_by(|a, b| (a.local, &a.uuid).cmp(&(b.local, &b.uuid)));
         Ok(operations)
     }
 
@@ -451,7 +458,7 @@ fn pending_uuid(path: &Path) -> io::Result<String> {
         _id: u64,
         checkpoint: Checkpoint,
         #[serde(rename = "recovery")]
-        _recovery: Recovery,
+        _recovery: NativeRecovery,
     }
 
     #[derive(Deserialize)]
@@ -463,14 +470,6 @@ fn pending_uuid(path: &Path) -> io::Result<String> {
     #[derive(Deserialize)]
     struct Operation {
         id: String,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum Recovery {
-        Pending,
-        UnfinishedWrites,
-        Finished,
     }
 
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid native recovery record");

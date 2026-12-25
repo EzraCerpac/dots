@@ -13,7 +13,7 @@ use crate::config::{RepoSetting, Vars, selection};
 
 use super::checkpoint::{LEGACY_RESTORE, MARKER, STAGING, legacy_marker};
 use super::keys::{self, LocalSettings};
-use super::native::{Native, exists, private_dir, read_native_file};
+use super::native::{Native, NativeRecovery, exists, private_dir, read_native_file};
 use super::publication::{messagepack_binary, messagepack_string, safe_path};
 use super::{Restore, blocked, host, invalid, state_repo, tracked, validate_origin};
 
@@ -1008,14 +1008,6 @@ struct NativeOperation {
 struct NativePending {
     checkpoint: PendingCheckpoint,
     recovery: NativeRecovery,
-}
-
-#[derive(Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum NativeRecovery {
-    Pending,
-    UnfinishedWrites,
-    Finished,
 }
 
 #[derive(Deserialize)]

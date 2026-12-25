@@ -138,7 +138,7 @@ Dir.mktmpdir do |dir|
     matrix = full ? full_matrix : short_matrix
     selected = %w[changes secrets]
     selected += %w[lint native distros] if code
-    selected += full ? %w[mac-build mac-tests package assets install] : %w[mac-pr] if code
+    selected += %w[mac-build mac-tests package assets install] if code && full
     needs = aggregate.fetch("needs").to_h { |id| [id, { "result" => selected.include?(id) ? "success" : "skipped" }] }
     needs.fetch("changes")["outputs"] = { "code" => code.to_s, "full" => full.to_s, "matrix" => JSON.generate(matrix) }
     prefix = workflow == "Release" ? "test / " : ""
@@ -159,6 +159,10 @@ Dir.mktmpdir do |dir|
     end
     check.call("all selected jobs succeeded", rows, nil)
     check.call("omitted unselected jobs", rows.reject { |row| row["conclusion"] == "skipped" }, nil)
+    if (optional = rows.find { |row| row["conclusion"] == "skipped" })
+      check.call("cancelled unselected job", rows.map { |row| row == optional ? row.merge("conclusion" => "cancelled") : row },
+                 "Unselected job was not skipped")
+    end
     if code && !full
       %w[x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin].each do |target|
         name = "Rust tests (#{target})"
@@ -201,9 +205,6 @@ Dir.mktmpdir do |dir|
     check.call("absent leg", without_leg, "Missing required job: Package (linux-arm64)")
     check.call("leg from earlier attempt", without_leg + [selected_row.merge("run_attempt" => attempt - 1)], "different run or attempt")
     check.call("duplicate leg", rows + [selected_row], "Duplicate job")
-    optional = rows.find { |row| row["conclusion"] == "skipped" }
-    check.call("cancelled unselected job", rows.map { |row| row == optional ? row.merge("conclusion" => "cancelled") : row },
-               "Unselected job was not skipped")
     needs.fetch("package")["result"] = "failure"
     check.call("failed package group", rows, "package group: expected success, got failure")
   end

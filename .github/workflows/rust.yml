@@ -78,7 +78,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.matrix).linux }}
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix).native }}
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -90,6 +90,7 @@ jobs:
           target: ${{ matrix.target }}
       - uses: ./.github/actions/scenario-tools
       - name: Install zsh on Ubuntu
+        if: runner.os == 'Linux'
         run: |
           if ! command -v zsh >/dev/null; then
             sudo dpkg -i "$RUNNER_TEMP/dots-scenario-tools"/ubuntu-packages/*.deb
@@ -102,26 +103,6 @@ jobs:
       - name: Run dots init and dots up in a fresh container
         if: matrix.platform == 'linux-amd64' && needs.changes.outputs.full == 'false'
         run: bash .github/scripts/run-first-run "target/$TARGET/debug/dots"
-
-  mac-pr:
-    name: Rust tests (aarch64-apple-darwin)
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'false'
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-toolchain
-        with:
-          target: aarch64-apple-darwin
-      - uses: ./.github/actions/scenario-tools
-      - name: Test
-        run: |
-          export PATH="$GITHUB_WORKSPACE/.github/scripts/scenario-bin:$PATH"
-          for tool in bash zsh fish git jq age age-keygen mise gitleaks; do command -v "$tool"; done
-          bash .github/scripts/run-native-tests aarch64-apple-darwin
 
   mac-build:
     name: Build Cargo tests (${{ matrix.target }})
@@ -308,7 +289,7 @@ jobs:
   ci:
     name: ci
     if: always()
-    needs: [changes, lint, native, mac-pr, mac-build, mac-tests, distros, secrets, package, assets, install]
+    needs: [changes, lint, native, mac-build, mac-tests, distros, secrets, package, assets, install]
     permissions:
       actions: read
       contents: read

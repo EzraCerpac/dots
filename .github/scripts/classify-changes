@@ -54,7 +54,7 @@ matrix=$(jq -cn --argjson full "$full" '
     ] as $mac_all |
     (if $full then $mac_all else [] end) as $mac |
     {
-        linux: {include:$linux},
+        native: {include:(if $full then $linux else $linux + $mac_all[:1] end)},
         mac: {include:$mac},
         shards: {include:[$mac[] | . + {shard:1}, . + {shard:2}]},
         packages: {include:(if $full then $linux + $mac else [] end)}

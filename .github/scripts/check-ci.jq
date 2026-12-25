@@ -46,7 +46,10 @@ def group($id; $selected; $names; $placeholder):
       else "Unexpected job: \(.name)"
       end)
   ] as $errors
-| ($jobs[] | "- \(.name): \(.status) / \(.conclusion)"),
+| ($jobs[] | "- \(.name): \(.status) / \(.conclusion)" +
+    (if .conclusion == "cancelled" and .runner_id == 0 and .steps == [] then
+       " — no runner assigned ([job \(.id)](\(.html_url)))"
+     else "" end)),
   (if ($errors | length) > 0 then
     ($errors | join("\n") + "\n" | halt_error(1))
   else "All required jobs succeeded in this run attempt."

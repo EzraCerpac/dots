@@ -150,11 +150,12 @@ Dir.mktmpdir do |dir|
     check = lambda do |description, payload, issue|
       # Exercise the workflow's invocation with multiple API pages.
       File.write(env.fetch("JOBS_RESPONSE"), JSON.generate(payload.each_slice(3).map { |page| { "jobs" => page } }))
-      _, stderr, status = Open3.capture3(env.merge("RESULTS" => JSON.generate(needs), "GITHUB_WORKFLOW" => workflow),
-                                       "bash", "-eo", "pipefail", "-c", step.fetch("run"))
+      stdout, stderr, status = Open3.capture3(env.merge("RESULTS" => JSON.generate(needs), "GITHUB_WORKFLOW" => workflow),
+                                            "bash", "-eo", "pipefail", "-c", step.fetch("run"))
       pass = issue ? !status.success? && stderr.include?(issue) : status.success?
       raise "#{label}, #{description}: #{stderr}" unless pass
       puts "#{label}: #{description} passed"
+      stdout
     end
     check.call("all selected jobs succeeded", rows, nil)
     check.call("omitted unselected jobs", rows.reject { |row| row["conclusion"] == "skipped" }, nil)
@@ -183,7 +184,17 @@ Dir.mktmpdir do |dir|
     without_leg = rows.reject { |row| row["name"] == leg }
     selected_row = rows.find { |row| row["name"] == leg }
     rejection = "Required job did not complete successfully on a runner"
-    check.call("cancelled leg", without_leg + [selected_row.merge("conclusion" => "cancelled")], rejection)
+    url = "https://github.com/example/dots/actions/runs/#{run}/job/901"
+    cancelled = selected_row.merge("conclusion" => "cancelled", "steps" => [], "id" => 901, "html_url" => url)
+    summary = check.call("cancelled after assignment", without_leg + [cancelled], rejection)
+    raise "assigned job marked unassigned" if summary.include?("no runner assigned")
+    # GitHub reports a start time even for jobs it never assigned.
+    unassigned = cancelled.merge("runner_id" => 0)
+    summary = check.call("cancelled before assignment", without_leg + [unassigned], rejection)
+    raise "missing unassigned job link" unless summary.include?("no runner assigned ([job 901](#{url}))")
+    started = unassigned.merge("steps" => [{ "name" => "Set up job" }])
+    summary = check.call("cancelled with recorded steps", without_leg + [started], rejection)
+    raise "job with steps marked unassigned" if summary.include?("no runner assigned")
     check.call("never-assigned leg", without_leg + [selected_row.merge("runner_id" => 0)], rejection)
     check.call("never-started leg", without_leg + [selected_row.merge("status" => "queued", "conclusion" => nil, "started_at" => nil)], rejection)
     check.call("skipped selected leg", without_leg + [selected_row.merge("conclusion" => "skipped")], rejection)

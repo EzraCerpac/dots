@@ -224,16 +224,14 @@ pub use macos::install_release_app;
 #[cfg(target_os = "macos")]
 mod macos {
     use std::{
-        ffi::CString,
-        os::unix::{ffi::OsStrExt, fs::MetadataExt},
+        os::unix::fs::MetadataExt,
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use nix::libc;
     use serde_json::json;
 
     use crate::{
-        packages::{adopt, edit},
+        packages::{adopt, edit, rename_noclobber},
         targets::{AppInstallation, github_repo, marker_filename},
     };
 
@@ -431,7 +429,7 @@ mod macos {
                     )));
                 }
                 if previous_node.is_some() {
-                    rename(&app.path, &backup, libc::RENAME_EXCL)
+                    rename_noclobber(&app.path, &backup)
                         .map_err(|err| path_error(&app.path, err))?;
                     backed_up = Some(&app.path);
                     if metadata(&backup)?.as_ref().map(node) != previous_node {
@@ -442,7 +440,7 @@ mod macos {
                     }
                 }
             }
-            rename(&stage, &target, libc::RENAME_EXCL).map_err(|err| path_error(&target, err))?;
+            rename_noclobber(&stage, &target).map_err(|err| path_error(&target, err))?;
             installed = true;
             #[cfg(test)]
             tests::before_marker_commit();
@@ -470,9 +468,9 @@ mod macos {
             let stage_restored = !installed
                 || (metadata(&target)
                     .is_ok_and(|meta| meta.as_ref().map(node) == Some(staged_node))
-                    && rename(&target, &stage, libc::RENAME_EXCL).is_ok());
+                    && rename_noclobber(&target, &stage).is_ok());
             let previous_restored =
-                backed_up.is_none_or(|path| rename(&backup, path, libc::RENAME_EXCL).is_ok());
+                backed_up.is_none_or(|path| rename_noclobber(&backup, path).is_ok());
             if stage_restored && previous_restored {
                 return Err(issue);
             }
@@ -488,19 +486,6 @@ mod macos {
 
     fn node(meta: &fs::Metadata) -> (u64, u64) {
         (meta.dev(), meta.ino())
-    }
-
-    fn rename(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
-        let c_path =
-            |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other);
-        let from = c_path(from)?;
-        let to = c_path(to)?;
-        // Keep an unrelated destination intact if it appears during publication.
-        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
     }
 
     #[cfg(test)]

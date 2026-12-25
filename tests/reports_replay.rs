@@ -1,49 +1,19 @@
+#[path = "support/reports.rs"]
+mod reports;
 mod support;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use dots_cli::{report::Report, ui::transcript};
-use serde_json::{Value, json};
-use support::{FixtureCommand, World};
-
-fn dots(world: &World) -> FixtureCommand<'_> {
-    let home = world.home();
-    let mut command = world.dots();
-    command
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-        .env("MISE_CONFIG_DIR", home.join(".config/mise"))
-        .env("MISE_DATA_DIR", home.join(".local/share/mise"))
-        .env("MISE_STATE_DIR", home.join(".local/state/mise"))
-        .env("MISE_CACHE_DIR", home.join(".cache/mise"));
-    command
-}
-
-fn fixture(command: &str, time: u64, status: u8) -> Value {
-    json!({
-        "command": command,
-        "finished_at_ms": time,
-        "status": status,
-        "next": null,
-        "stages": [],
-    })
-}
-
-fn save(dir: &Path, name: &str, report: &Value) {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dir.join(name))
-        .unwrap();
-    serde_json::to_writer(file, report).unwrap();
-}
+use reports::{dots, fixture, save};
+use serde_json::json;
+use support::World;
 
 fn snapshot(dir: &Path) -> BTreeMap<OsString, Vec<u8>> {
     fs::read_dir(dir)
@@ -78,14 +48,9 @@ fn guard_commands(world: &World) -> (PathBuf, PathBuf) {
 fn new_up_last_replays_latest_saved_update_read_only() {
     let world = World::new();
     let store = world.home().join(".local/state/dots/reports");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&store)
-        .unwrap();
-    save(&store, "z-older.json", &fixture("up", 1000, 0));
-    save(&store, "newer-sync.json", &fixture("sync", 3000, 17));
-    save(&store, ".pending-update", &fixture("up", 4000, 71));
+    save(&world, "z-older.json", &fixture("up", 1000, 0));
+    save(&world, "newer-sync.json", &fixture("sync", 3000, 17));
+    save(&world, ".pending-update", &fixture("up", 4000, 71));
 
     let latest = json!({
         "command": "up",
@@ -106,7 +71,7 @@ fn new_up_last_replays_latest_saved_update_read_only() {
             }],
         }],
     });
-    save(&store, "a-latest-update.json", &latest);
+    save(&world, "a-latest-update.json", &latest);
     let saved = snapshot(&store);
     let report: Report = serde_json::from_value(latest).unwrap();
     let mut expected = Vec::new();

@@ -1,53 +1,13 @@
+#[path = "support/reports.rs"]
+mod reports;
 mod support;
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-use std::path::PathBuf;
+use std::fs::{self, File};
 use std::process::Stdio;
 
-use serde_json::{Value, json};
-use support::{FixtureCommand, World};
-
-fn dots(world: &World) -> FixtureCommand<'_> {
-    let home = world.home();
-    let mut command = world.dots();
-    command
-        .env("CODEX_HOME", home.join(".codex"))
-        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
-        .env("MISE_CONFIG_DIR", home.join(".config/mise"))
-        .env("MISE_DATA_DIR", home.join(".local/share/mise"))
-        .env("MISE_STATE_DIR", home.join(".local/state/mise"))
-        .env("MISE_CACHE_DIR", home.join(".cache/mise"));
-    command
-}
-
-fn fixture(command: &str, time: u64, status: u8) -> Value {
-    json!({
-        "command": command,
-        "finished_at_ms": time,
-        "status": status,
-        "next": null,
-        "stages": [],
-    })
-}
-
-fn save(world: &World, name: &str, report: Value) -> PathBuf {
-    let dir = world.home().join(".local/state/dots/reports");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .unwrap();
-    let path = dir.join(name);
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .unwrap();
-    serde_json::to_writer(file, &report).unwrap();
-    path
-}
+use reports::{dots, fixture, save};
+use serde_json::json;
+use support::World;
 
 #[test]
 fn new_reports_list_newest_first_in_pipes_and_redirects() {
@@ -55,7 +15,7 @@ fn new_reports_list_newest_first_in_pipes_and_redirects() {
     let old = save(
         &world,
         "z-old's report.json",
-        fixture("remove", 1_704_067_200_000, 0),
+        &fixture("remove", 1_704_067_200_000, 0),
     );
     let mut deferred = fixture("up", 1_704_067_201_001, 0);
     deferred["stages"] = json!([{
@@ -66,22 +26,22 @@ fn new_reports_list_newest_first_in_pipes_and_redirects() {
         "changes": [],
         "issues": [],
     }]);
-    let deferred = save(&world, "y-deferred.json", deferred);
+    let deferred = save(&world, "y-deferred.json", &deferred);
     let failed = save(
         &world,
         "b-failed.json",
-        fixture("test", 1_704_067_202_002, 130),
+        &fixture("test", 1_704_067_202_002, 130),
     );
     let mut cancelled = fixture("sync", 1_704_067_203_003, 0);
     cancelled["cancelled"] = json!(true);
-    let cancelled_sync = save(&world, "a-cancelled-sync.json", cancelled);
+    let cancelled_sync = save(&world, "a-cancelled-sync.json", &cancelled);
     let mut cancelled = fixture("test", 1_704_067_204_004, 23);
     cancelled["cancelled"] = json!(true);
-    let cancelled_child = save(&world, "a-cancelled-child.json", cancelled);
+    let cancelled_child = save(&world, "a-cancelled-child.json", &cancelled);
     save(
         &world,
         ".pending-incomplete",
-        fixture("test", 1_704_067_205_005, 0),
+        &fixture("test", 1_704_067_205_005, 0),
     );
 
     let expected = format!(
@@ -124,12 +84,12 @@ fn new_reports_distinguish_newlines_from_literal_backslashes_in_paths() {
     save(
         &world,
         "line\nnext.json",
-        fixture("up", 1_704_067_200_000, 0),
+        &fixture("up", 1_704_067_200_000, 0),
     );
     save(
         &world,
         r"line\nnext.json",
-        fixture("up", 1_704_067_201_000, 0),
+        &fixture("up", 1_704_067_201_000, 0),
     );
 
     let output = dots(&world).arg("reports").output().unwrap();
@@ -145,11 +105,11 @@ fn new_reports_distinguish_newlines_from_literal_backslashes_in_paths() {
 #[test]
 fn new_reports_filter_accepts_canonical_commands_and_aliases() {
     let world = World::new();
-    save(&world, "older.json", fixture("up", 1_704_067_200_000, 0));
+    save(&world, "older.json", &fixture("up", 1_704_067_200_000, 0));
     save(
         &world,
         "newer.json",
-        fixture("remove", 1_704_067_201_000, 0),
+        &fixture("remove", 1_704_067_201_000, 0),
     );
 
     for (canonical, alias, other) in [("up", "update", "remove"), ("remove", "uninstall", "up")] {
@@ -201,7 +161,7 @@ fn new_verbose_reports_show_next_actions_without_log_tails() {
         "changes": [{"item": "sample", "before": "1", "after": "2"}],
         "issues": [{"diagnostic": "private reason", "next": "Run dots up.\u{1b}", "tail": "private output"}]
     }]);
-    save(&world, "saved-1-action.json", report);
+    save(&world, "saved-1-action.json", &report);
     let list = dots(&world)
         .args(["--verbose", "reports", "up"])
         .output()

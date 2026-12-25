@@ -942,3 +942,60 @@ fn unchanged_replay_keeps_screened_patches_when_screening_stalls() {
     );
     excluded(&scanned, &["unscreened after the stall"]);
 }
+
+#[test]
+fn new_replay_never_reaches_mise_for_a_scanner() {
+    let f = ReceiptWorld::with_scanner(true);
+    f.write(&f.publisher, "replayed-path", "screened replay body\n");
+    f.publish();
+    f.sync();
+
+    let mise = f.tools.join("mise");
+    let calls = f.fixture.join("mise-calls");
+    let recorder = "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/../mise-calls\"\nexit 17\n";
+    fs::remove_file(&mise).unwrap();
+    executable(&mise, recorder);
+    // A shim can belong to another installation than the one dots selects.
+    let other_mise = f.fixture.join("other/mise");
+    fs::create_dir(other_mise.parent().unwrap()).unwrap();
+    executable(&other_mise, recorder);
+
+    let capture = f.prepare_pager();
+    let direct = f.replay_to_pager(&capture);
+    present(&direct, &["replayed-path", "+screened replay body"]);
+    assert!(!calls.exists(), "a direct scanner invoked mise");
+
+    let scanner = f.tools.join("gitleaks");
+    let mut reached = Vec::new();
+    for (case, target) in [
+        ("missing", None),
+        ("shim", Some(&mise)),
+        ("other shim", Some(&other_mise)),
+    ] {
+        fs::remove_file(&scanner).ok();
+        if let Some(target) = target {
+            symlink(target, &scanner).unwrap();
+        }
+        let replay = f.replay_to_pager(&capture);
+        present(&replay, &["replayed-path", "Patch omitted for 1 file."]);
+        excluded(&replay, &["screened replay body"]);
+        if let Ok(log) = fs::read_to_string(&calls) {
+            reached.push((case, log));
+            fs::remove_file(&calls).unwrap();
+        }
+    }
+    assert!(reached.is_empty(), "replay invoked mise: {reached:#?}");
+
+    // A direct scanner behind the shim still screens the patch.
+    let direct = f.fixture.join("direct");
+    fs::create_dir(&direct).unwrap();
+    executable(&direct.join("gitleaks"), SCANNER);
+    let mut command = f.dots(&f.root, &["sync", "--last"]);
+    command.env("PATH", std::env::join_paths([&f.tools, &direct]).unwrap());
+    f.terminal(command);
+    present(
+        &fs::read_to_string(&capture).unwrap(),
+        &["+screened replay body"],
+    );
+    assert!(!calls.exists(), "replay invoked mise past its shim");
+}

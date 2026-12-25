@@ -18,8 +18,8 @@ use crate::config_commands::{ExecutableOrigin, PIN_PREFIX};
 use crate::{Ctx, Fail};
 
 pub(crate) use mise::{
-    config_paths, mise_binary, mise_version, quiet_probe, require_mise, tool_path,
-    validate_selection,
+    config_paths, direct_tool_path, mise_binary, mise_version, quiet_probe, require_mise,
+    tool_path, validate_selection,
 };
 
 pub(crate) fn fill_commit_identity<E>(

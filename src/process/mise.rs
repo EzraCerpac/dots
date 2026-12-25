@@ -254,18 +254,33 @@ impl<'a> Mise<'a> {
     }
 }
 
+fn on_path(env: &Env, name: &str) -> impl Iterator<Item = PathBuf> {
+    env.get("PATH")
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(move |dir| env.cwd().join(dir).join(name))
+        .filter(|path| is_executable(path))
+}
+
+/// Find a tool on `PATH` that runs without mise.
+pub(crate) fn direct_tool_path(env: &Env, name: &str) -> Option<PathBuf> {
+    let mise = mise_binary(env)
+        .ok()
+        .and_then(|mise| mise.canonicalize().ok());
+    on_path(env, name).find(|path| {
+        // A shim may belong to another mise than the one dots selects.
+        path.canonicalize()
+            .is_ok_and(|target| Some(&target) != mise.as_ref() && !target.ends_with("mise"))
+    })
+}
+
 pub(crate) fn tool_path(
     env: &Env,
     name: &str,
     install: bool,
     mut mise: impl FnMut(&[&str]) -> Option<Vec<u8>>,
 ) -> PathBuf {
-    let on_path = env
-        .get("PATH")
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .map(|dir| env.cwd().join(dir).join(name))
-        .find(|path| is_executable(path));
+    let on_path = on_path(env, name).next();
     if let Some(path) = &on_path {
         // A native shim would select a tool in the caller's directory.
         let mise_shim = path.is_symlink()

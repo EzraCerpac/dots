@@ -160,22 +160,30 @@ fn screen(
     {
         return;
     }
-    let gitleaks = crate::process::tool_path(env, "gitleaks", false, |args| {
-        let mise = crate::process::mise_binary(env).ok()?;
-        let managed = crate::config::Root::from_dir(env, root).ok()?;
-        let selected = crate::config::selection::read(&managed, env).ok()?;
-        let mut command = crate::process::quiet_probe(&mise, root, dir.path(), env);
-        match env.get("MISE_STATE_DIR") {
-            Some(state) => command.env("MISE_STATE_DIR", state),
-            None => command.env_remove("MISE_STATE_DIR"),
-        };
-        run(
-            command
-                .env("MISE_ENV", selected.active_environments())
-                .args(args),
-            budget,
-        )
-    });
+    let gitleaks = if replay {
+        // Replay promises to run without mise.
+        crate::process::direct_tool_path(env, "gitleaks")
+    } else {
+        Some(crate::process::tool_path(env, "gitleaks", false, |args| {
+            let mise = crate::process::mise_binary(env).ok()?;
+            let managed = crate::config::Root::from_dir(env, root).ok()?;
+            let selected = crate::config::selection::read(&managed, env).ok()?;
+            let mut command = crate::process::quiet_probe(&mise, root, dir.path(), env);
+            match env.get("MISE_STATE_DIR") {
+                Some(state) => command.env("MISE_STATE_DIR", state),
+                None => command.env_remove("MISE_STATE_DIR"),
+            };
+            run(
+                command
+                    .env("MISE_ENV", selected.active_environments())
+                    .args(args),
+                budget,
+            )
+        }))
+    };
+    let Some(gitleaks) = gitleaks else {
+        return;
+    };
     let Some(scanner) = Scanner::new(&tools, &gitleaks, root, dir.path(), budget) else {
         return;
     };

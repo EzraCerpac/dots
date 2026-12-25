@@ -656,6 +656,7 @@ Every issue comes with a diagnostic and a recovery action.
 - A missing gitleaks produces a receipt such as `dots sync: kept 2 files on disk · pulled dev +1, main +0 · not pushed`, headed by the issue `NOT SHARED: gitleaks not found; local edits kept on disk, nothing pushed` and the action to install it.
 
 `dots sync --last` does nothing but replay this checkout's latest receipt from the recorded Git revisions, with neither the network nor mise.
+It screens patches only with a gitleaks on `PATH` that is not a mise shim; without one it lists the files without their patches.
 It compares each recorded conflict revision with its merge result under the same screening as other patches.
 It spends at most three seconds screening patches and keeps at most 1 MiB for the pager.
 It shows a patch only when gitleaks returns a clean JSON report for both versions of the file and for the text displayed; otherwise it lists the file without its patch.

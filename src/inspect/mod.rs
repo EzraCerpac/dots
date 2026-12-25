@@ -2,9 +2,8 @@ use std::process::Command;
 
 use serde::de::DeserializeOwned;
 
-use crate::report::Command as Report;
-use crate::run::{Issue, Outcome, Policy, Run, Sink, StageId, exit_code};
-use crate::{Ctx, Fail};
+use crate::Fail;
+use crate::run::{Issue, Outcome, Run, exit_code};
 
 pub mod packages;
 mod retirement;
@@ -14,21 +13,6 @@ mod test_command;
 pub use retirement::retire_dotfiles;
 pub use status::status;
 pub use test_command::test;
-
-fn with_report(ctx: &Ctx, command: Report, action: impl FnOnce(Run<'_>) -> u8) -> u8 {
-    let run = Run::begin(ctx, Sink::Report(command));
-    if let Err(error) = crate::cli::require_config(&ctx.root) {
-        return startup_error(
-            run,
-            error,
-            &format!(
-                "Create a configuration with dots init or set DOTS_ROOT, then rerun your original dots {} command with the same arguments.",
-                command.name()
-            ),
-        );
-    }
-    action(run)
-}
 
 fn startup_error(run: Run<'_>, error: Fail, next: &str) -> u8 {
     if run.cancelled() {
@@ -40,12 +24,6 @@ fn startup_error(run: Run<'_>, error: Fail, next: &str) -> u8 {
     run.issue(startup, Issue::new(diagnostic, next));
     run.finish(startup, Outcome::Failed);
     run.end(error.status)
-}
-
-fn run_command(run: &Run<'_>, stage: StageId, cmd: Command, label: &str) -> Result<u8, Fail> {
-    run.run(stage, cmd, Policy::Ordinary)
-        .map(exit_code)
-        .map_err(|error| Fail::new(1, format!("cannot run {label}: {error}")))
 }
 
 fn read_json<T: DeserializeOwned>(

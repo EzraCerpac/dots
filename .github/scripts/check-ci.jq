@@ -10,9 +10,8 @@ def group($id; $selected; $names; $placeholder):
     group("changes"; true; ["Classify changes"]; null),
     group("secrets"; true; ["Secret scan"]; null),
     group("lint"; $code; ["Rust lint"]; null),
-    group("native"; $code; [$matrix.linux.include[] | "Rust tests (\(.target))"]; "Rust tests (${{ matrix.target }})"),
+    group("native"; $code; [$matrix.native.include[] | "Rust tests (\(.target))"]; "Rust tests (${{ matrix.target }})"),
     group("distros"; $code; ["Fedora", "Arch", "Alpine"] | map("Rust tests (\(.))"); "Rust tests (${{ matrix.distro }})"),
-    group("mac-pr"; $code and ($full | not); ["Rust tests (aarch64-apple-darwin)"]; null),
     group("mac-build"; $extended; [$matrix.mac.include[] | "Build Cargo tests (\(.target))"]; "Build Cargo tests (${{ matrix.target }})"),
     group("mac-tests"; $extended; [$matrix.shards.include[] | "Rust tests (\(.target) shard \(.shard)/2)"]; "Rust tests (${{ matrix.target }} shard ${{ matrix.shard }}/2)"),
     group("package"; $extended; [$matrix.packages.include[] | "Package (\(.platform))"]; "Package (${{ matrix.platform }})"),
@@ -46,7 +45,10 @@ def group($id; $selected; $names; $placeholder):
       else "Unexpected job: \(.name)"
       end)
   ] as $errors
-| ($jobs[] | "- \(.name): \(.status) / \(.conclusion)"),
+| ($jobs[] | "- \(.name): \(.status) / \(.conclusion)" +
+    (if .conclusion == "cancelled" and .runner_id == 0 and .steps == [] then
+       " — no runner assigned ([job \(.id)](\(.html_url)))"
+     else "" end)),
   (if ($errors | length) > 0 then
     ($errors | join("\n") + "\n" | halt_error(1))
   else "All required jobs succeeded in this run attempt."

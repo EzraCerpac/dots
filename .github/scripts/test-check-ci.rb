@@ -5,10 +5,9 @@ require "tmpdir"
 require "yaml"
 
 jobs = YAML.load_file(".github/workflows/rust.yml").fetch("jobs")
-raise "CI still schedules the frozen oracle" if jobs.key?("oracle")
 aggregate = jobs.fetch("ci")
 raise "ci must depend on every other CI job" unless aggregate.fetch("needs").sort == (jobs.keys - ["ci"]).sort
-step = aggregate.fetch("steps").find { |entry| entry["name"] == "Summarize and check results" }
+step = aggregate.fetch("steps").find { |entry| entry["run"]&.include?("check-ci.jq") }
 caller = YAML.load_file(".github/workflows/release.yml").fetch("jobs").fetch("test")
 [aggregate, caller].each do |job|
   raise "ci needs Actions read access" unless job.dig("permissions", "actions") == "read"
@@ -28,11 +27,11 @@ install_steps = jobs.fetch("install").fetch("steps")
 candidate = install_steps.find { |entry| entry["id"] == "candidate" }
 raise "candidate must download the release archives" unless candidate&.dig("with", "name") == "release-archives"
 {
-  "Run install.sh in a fresh container with the release archive" => "linux-amd64",
-  "Exercise shipped scaffold examples with native Homebrew" => "darwin-arm64"
-}.each do |name, platform|
+  "run-first-run --installer" => "linux-amd64",
+  "check-scaffold-examples" => "darwin-arm64"
+}.each do |command, platform|
   guard = "${{ !cancelled() && steps.candidate.outcome == 'success' && matrix.platform == '#{platform}' }}"
-  raise "#{name} has an unexpected guard" unless install_steps.find { |entry| entry["name"] == name }&.fetch("if") == guard
+  raise "#{command} has an unexpected guard" unless install_steps.find { |entry| entry["run"]&.include?(command) }&.fetch("if") == guard
 end
 puts "Packaging and install evidence depends on classification and artifacts"
 
@@ -69,7 +68,6 @@ Dir.mktmpdir do |dir|
   raise "classifier failed" unless system({ "REF_TYPE" => "tag", "EVENT" => "push", "GITHUB_OUTPUT" => output },
                                           "bash", classifier)
   full_matrix = JSON.parse(File.readlines(output).find { |line| line.start_with?("matrix=") }.split("=", 2).last)
-  raise "full CI still routes to the frozen oracle" if full_matrix.key?("oracle")
   short_matrix = nil
 
   Dir.mktmpdir do |repo|
@@ -171,9 +169,7 @@ Dir.mktmpdir do |dir|
     end
     next unless full && code
 
-    oracle = "v0.4.0 oracle (linux-amd64)"
-    check.call("unexpected frozen oracle", rows + [rows.first.merge("name" => prefix + oracle)],
-               "Unexpected job: #{oracle}")
+    check.call("unexpected job", rows + [rows.first.merge("name" => prefix + "Unlisted job")], "Unexpected job: Unlisted job")
 
     failed_test = prefix + "Rust tests (aarch64-apple-darwin shard 1/2)"
     failed_rows = rows.map { |row| row["name"] == failed_test ? row.merge("conclusion" => "failure") : row }

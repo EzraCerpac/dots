@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::run::Outcome;
+use crate::ui::terminal_text;
 use crate::{Args, Ctx, Fail};
 
 #[derive(Clone, Copy, Debug)]
@@ -299,26 +300,9 @@ impl Tools {
     }
 }
 
-fn printable(text: &str) -> String {
-    let mut printable = String::new();
-    for c in text.chars() {
-        if terminal_control(c) {
-            printable.extend(c.escape_default());
-        } else {
-            printable.push(c);
-        }
-    }
-    printable
-}
-
-pub(crate) fn terminal_control(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
 fn path_label(path: &Path) -> String {
     match path.to_str() {
-        Some(path) => printable(&path.replace('\\', "\\\\")),
+        Some(path) => terminal_text(&path.replace('\\', "\\\\")).to_string(),
         None => path
             .as_os_str()
             .as_encoded_bytes()
@@ -341,8 +325,8 @@ fn metadata(receipt: &Receipt, view: View) -> String {
         text.push_str("Latest sync\n");
     }
     for issue in &receipt.issues {
-        let _ = writeln!(text, "{}", printable(&issue.diagnostic));
-        let _ = writeln!(text, "  {}", printable(&issue.next_action));
+        let _ = writeln!(text, "{}", terminal_text(&issue.diagnostic));
+        let _ = writeln!(text, "  {}", terminal_text(&issue.next_action));
     }
     text.push_str("dots sync: ");
     if !receipt.local_only {
@@ -357,7 +341,7 @@ fn metadata(receipt: &Receipt, view: View) -> String {
             receipt.kept, receipt.pulled_dev, receipt.pulled_main
         );
     }
-    text.push_str(&printable(&receipt.outcome));
+    let _ = write!(text, "{}", terminal_text(&receipt.outcome));
     if !receipt.shared.is_empty() && matches!(receipt.stage_outcome, Outcome::Deferred) {
         text.push_str(" · work deferred");
     }
@@ -368,7 +352,7 @@ fn metadata(receipt: &Receipt, view: View) -> String {
     for (side, group) in receipt.conflicts() {
         let _ = writeln!(text, "Auto-resolved conflicts in favor of published {side}");
         if let Some(original) = &group.before {
-            let _ = writeln!(text, "  Original revision: {}", printable(original));
+            let _ = writeln!(text, "  Original revision: {}", terminal_text(original));
         }
         for path in &group.paths {
             let _ = writeln!(text, "  {}", path_label(path));

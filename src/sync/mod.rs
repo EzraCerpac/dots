@@ -282,7 +282,7 @@ fn remote_add_command(receipt: &Receipt) -> String {
         .checkout
         .as_deref()
         .and_then(Path::to_str)
-        .filter(|root| !root.chars().any(receipt::terminal_control))
+        .filter(|root| !root.chars().any(crate::ui::needs_terminal_escape))
         .map_or_else(
             || "\"$(dots root)\"".into(),
             |root| format!("'{}'", root.replace('\'', "'\\''")),

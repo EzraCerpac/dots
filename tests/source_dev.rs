@@ -66,6 +66,11 @@ fn has(text: &str, expected: &str) {
     );
 }
 
+// "pushed" alone also matches "not pushed" and "nothing pushed".
+fn has_pushed(receipt: &str) {
+    has(receipt, "· pushed ");
+}
+
 fn absent(text: &str, unwanted: &str) {
     assert!(!text.contains(unwanted), "found {unwanted:?} in {text}");
 }
@@ -1196,7 +1201,7 @@ sync_case!(active unchanged_sync_pushes_no_tags_or_main_changes, || {
     );
     f.git(&f.a, &["tag", "-am", "Local label", "local-label"]);
     f.write(&f.a, "local", "to dev\n");
-    has(&f.sync(&f.a), "pushed");
+    has_pushed(&f.sync(&f.a));
     assert_eq!(f.remote(), f.tip(&f.a));
     assert_eq!(f.git(&f.origin, &["tag", "--list"]), "");
     assert_eq!(f.git(&f.origin, &["rev-parse", "main"]), main);
@@ -1226,7 +1231,8 @@ sync_case!(active unchanged_retry_leaves_withdrawn_history_withdrawn, || {
     assert_eq!(f.remote(), initial);
     assert_eq!(f.git(&f.a, &["show", "dev:local"]), "local edit");
     assert!(!f.a.join("withdrawn").exists());
-    has(&f.sync(&f.a), "pushed");
+    has_pushed(&f.sync(&f.a));
+    assert_eq!(f.blob("dev", "local"), "local edit");
     absent(&f.tree(), "withdrawn");
 });
 
@@ -1262,7 +1268,8 @@ sync_case!(
         }
         assert!(!f.a.join("change-3").exists());
         assert_eq!(f.git(&f.a, &["show", "dev:local"]), "local edit");
-        has(&f.sync(&f.a), "pushed");
+        has_pushed(&f.sync(&f.a));
+        assert_eq!(f.blob("dev", "local"), "local edit");
         absent(&f.tree(), "change-3");
     }
 );
@@ -1651,7 +1658,8 @@ sync_case!(active unchanged_no_working_scanner_shares_nothing, || {
     assert_eq!(read(&f.a.join("text")), "edited\n");
     assert_eq!(f.git(&f.a, &["status", "--porcelain"]), "M text");
     script(&f.tools.join("gitleaks"), GITLEAKS_FIXTURE);
-    has(&f.sync(&f.a), "pushed");
+    has_pushed(&f.sync(&f.a));
+    assert_eq!(f.blob("dev", "text"), "edited");
 });
 
 sync_case!(

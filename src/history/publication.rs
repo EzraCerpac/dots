@@ -587,7 +587,7 @@ impl<'a> Entry<'a> {
     }
 }
 
-fn safe_path(path: &str) -> bool {
+pub(super) fn safe_path(path: &str) -> bool {
     path.split('/').all(|part| {
         !matches!(part, "" | "." | "..")
             && !part.eq_ignore_ascii_case(".git")
@@ -641,10 +641,15 @@ fn encrypted_file(data: &[u8], path: &str) -> bool {
     };
     let mut valid = 0;
     for _ in 0..4 {
-        let Some(key) = messagepack(&mut fields, false) else {
+        let Some(key) = messagepack_string(&mut fields) else {
             return false;
         };
-        let Some(value) = messagepack(&mut fields, key == b"ciphertext") else {
+        let value = if key == b"ciphertext" {
+            messagepack_binary(&mut fields)
+        } else {
+            messagepack_string(&mut fields)
+        };
+        let Some(value) = value else {
             return false;
         };
         let field = match key {
@@ -659,23 +664,31 @@ fn encrypted_file(data: &[u8], path: &str) -> bool {
     valid == 15 && fields.is_empty()
 }
 
-fn messagepack<'a>(input: &mut &'a [u8], binary: bool) -> Option<&'a [u8]> {
+/// The bytes of a string value. Callers check any UTF-8 they need.
+pub(super) fn messagepack_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (&tag, rest) = input.split_first()?;
-    let (size, rest) = match (binary, tag) {
-        (false, 0xa0..=0xbf) => (usize::from(tag & 31), rest),
-        (false, 0xd9) | (true, 0xc4) => (usize::from(*rest.first()?), rest.get(1..)?),
-        (false, 0xda) | (true, 0xc5) => (
-            u16::from_be_bytes(rest.get(..2)?.try_into().ok()?) as usize,
-            rest.get(2..)?,
-        ),
-        (false, 0xdb) | (true, 0xc6) => (
-            u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize,
-            rest.get(4..)?,
-        ),
-        _ => return None,
-    };
-    let (value, remainder) = rest.split_at_checked(size)?;
-    *input = remainder;
+    if let 0xa0..=0xbf = tag {
+        let (value, rest) = rest.split_at_checked(usize::from(tag & 31))?;
+        *input = rest;
+        return Some(value);
+    }
+    messagepack_sized(input, [0xd9, 0xda, 0xdb])
+}
+
+pub(super) fn messagepack_binary<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    messagepack_sized(input, [0xc4, 0xc5, 0xc6])
+}
+
+// The three tags announce a big-endian length of one, two or four bytes.
+fn messagepack_sized<'a>(input: &mut &'a [u8], tags: [u8; 3]) -> Option<&'a [u8]> {
+    let (tag, rest) = input.split_first()?;
+    let width = 1 << tags.iter().position(|known| known == tag)?;
+    let (size, rest) = rest.split_at_checked(width)?;
+    let size = size
+        .iter()
+        .fold(0, |size, &byte| size << 8 | usize::from(byte));
+    let (value, rest) = rest.split_at_checked(size)?;
+    *input = rest;
     Some(value)
 }
 

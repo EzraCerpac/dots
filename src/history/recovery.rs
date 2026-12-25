@@ -14,6 +14,7 @@ use crate::config::{RepoSetting, Vars, selection};
 use super::checkpoint::{LEGACY_RESTORE, MARKER, STAGING, legacy_marker};
 use super::keys::{self, LocalSettings};
 use super::native::{Native, exists, private_dir, read_native_file};
+use super::publication::{messagepack_binary, messagepack_string, safe_path};
 use super::{Restore, blocked, host, invalid, state_repo, tracked, validate_origin};
 
 const PREVIOUS: &str = "repo.git.pre-restore.";
@@ -2019,32 +2020,12 @@ fn regular_envelope(blob: &[u8], expected_path: &str) -> bool {
         && msgpack_string(&mut body) == Some("scheme")
         && msgpack_string(&mut body).is_some_and(|scheme| !scheme.is_empty())
         && msgpack_string(&mut body) == Some("ciphertext")
-        && msgpack_bytes(&mut body, false).is_some_and(|bytes| !bytes.is_empty())
+        && messagepack_binary(&mut body).is_some_and(|bytes| !bytes.is_empty())
         && body.is_empty()
 }
 
 fn msgpack_string<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
-    std::str::from_utf8(msgpack_bytes(input, true)?).ok()
-}
-
-fn msgpack_bytes<'a>(input: &mut &'a [u8], string: bool) -> Option<&'a [u8]> {
-    let (marker, rest) = input.split_first()?;
-    let (length, remaining) = match (string, marker) {
-        (true, 0xa0..=0xbf) => (u32::from(marker & 0x1f), rest),
-        (true, 0xd9) | (false, 0xc4) => (u32::from(*rest.first()?), rest.get(1..)?),
-        (true, 0xda) | (false, 0xc5) => (
-            u32::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?)),
-            rest.get(2..)?,
-        ),
-        (true, 0xdb) | (false, 0xc6) => (
-            u32::from_be_bytes(rest.get(..4)?.try_into().ok()?),
-            rest.get(4..)?,
-        ),
-        _ => return None,
-    };
-    let (value, rest) = remaining.split_at_checked(length as usize)?;
-    *input = rest;
-    Some(value)
+    std::str::from_utf8(messagepack_string(input)?).ok()
 }
 
 fn host_stream(profile: &str) -> bool {
@@ -2065,17 +2046,7 @@ fn physical_home(native: &Native<'_, '_>) -> Result<PathBuf, Fail> {
 }
 
 fn home_path(home: &Path, relative: &str) -> Option<PathBuf> {
-    relative
-        .split('/')
-        .all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && !part.eq_ignore_ascii_case(".git")
-                && !part.contains(['\\', ':'])
-                && !part.chars().any(char::is_control)
-        })
-        .then(|| home.join(relative))
+    safe_path(relative).then(|| home.join(relative))
 }
 
 fn apply(

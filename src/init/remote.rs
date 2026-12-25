@@ -57,9 +57,7 @@ pub(super) fn configure(
     println!();
     println!("No remote yet. To share this configuration, create an empty repository and run");
     command_line("git -C ", git.root, " remote add origin URL")?;
-    print_push(git, &seed)?;
-    explain_seed();
-    Ok(())
+    print_push(git, &seed)
 }
 
 fn gh(git: &Git<'_>, args: &[&str]) -> Option<Output> {
@@ -120,9 +118,7 @@ fn create_and_push(
             "GitHub did not confirm that it created {repo}. Check that the repository exists and is empty before running"
         );
         command_line("git -C ", git.root, &format!(" remote add origin '{url}'"))?;
-        print_push(git, seed)?;
-        explain_seed();
-        return Ok(());
+        return print_push(git, seed);
     }
     println!("created private GitHub repository {repo}");
 
@@ -134,9 +130,7 @@ fn create_and_push(
             Ok(false) => {
                 println!("Could not add origin. Add the repository and push the seed with");
                 command_line("git -C ", git.root, &format!(" remote add origin '{url}'"))?;
-                print_push(git, seed)?;
-                explain_seed();
-                return Ok(());
+                return print_push(git, seed);
             }
             Ok(true) => {
                 println!("Git reported a failure while adding origin, but origin exists.");
@@ -164,9 +158,7 @@ fn create_and_push(
     } else {
         println!("Could not finish pushing the seed to origin. Retry with");
     }
-    print_push(git, seed)?;
-    explain_seed();
-    Ok(())
+    print_push(git, seed)
 }
 
 fn effective_urls_match(git: &Git<'_>, expected: &RepoSetting) -> bool {
@@ -210,11 +202,9 @@ fn print_push(git: &Git<'_>, seed: &str) -> Result<(), Fail> {
         "git -C ",
         git.root,
         &format!(" {push} {tags} {submodules} {origin} '{main}' '{dev}'"),
-    )
-}
-
-fn explain_seed() {
+    )?;
     println!(
         "These publish only the seed. Later changes are shared with dots sync, which scans them first."
     );
+    Ok(())
 }

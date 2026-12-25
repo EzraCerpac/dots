@@ -1,6 +1,6 @@
 use std::io::{self, Read as _};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nix::libc;
+
+use crate::supervisor::{nonblocking, require_waitable_children};
 
 pub(super) struct Budget {
     deadline: Instant,
@@ -104,17 +106,7 @@ impl Drop for ChildGroup<'_> {
 }
 
 pub(super) fn leaders_waitable() -> bool {
-    sigchld_action().is_some_and(|action| {
-        action.sa_sigaction == libc::SIG_DFL && action.sa_flags & libc::SA_NOCLDWAIT == 0
-    })
-}
-
-fn sigchld_action() -> Option<libc::sigaction> {
-    let mut action = MaybeUninit::<libc::sigaction>::uninit();
-    // SAFETY: A null input queries the current disposition without changing it.
-    let result = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) };
-    // SAFETY: A successful query initializes the output.
-    (result == 0).then(|| unsafe { action.assume_init() })
+    require_waitable_children().is_ok()
 }
 
 fn kill_group(pid: u32) {
@@ -142,15 +134,6 @@ fn observe_exit(pid: u32) -> io::Result<()> {
             return Err(error);
         }
     }
-}
-
-fn nonblocking(fd: RawFd) -> io::Result<()> {
-    // SAFETY: fd is borrowed from live ChildStdout for both fcntl calls.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 pub(super) fn run(command: &mut Command, budget: &Budget, limit: usize) -> Option<Vec<u8>> {
@@ -183,6 +166,15 @@ pub(super) fn run(command: &mut Command, budget: &Budget, limit: usize) -> Optio
 mod tests {
     use super::*;
     use crate::receipt::tests::isolated_env;
+
+    fn sigchld_action() -> Option<libc::sigaction> {
+        let mut action = MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: A null input queries the current disposition without changing it.
+        let result =
+            unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) };
+        // SAFETY: A successful query initializes the output.
+        (result == 0).then(|| unsafe { action.assume_init() })
+    }
 
     fn set_sigchld(handler: libc::sighandler_t, flags: libc::c_int) -> io::Result<()> {
         // SAFETY: The action starts zeroed, with an empty mask and no restorer.

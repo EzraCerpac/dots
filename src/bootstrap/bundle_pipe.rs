@@ -23,14 +23,7 @@ pub struct BundlePipe {
 impl BundlePipe {
     pub fn new(json: &[u8]) -> Result<Self, Fail> {
         let (reader, writer) = io::pipe().map_err(pipe_error)?;
-        let fd = writer.as_raw_fd();
-        // SAFETY: the pipe owns this valid descriptor for both calls.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags == -1 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == -1 {
-                return Err(pipe_error(io::Error::last_os_error()));
-            }
-        }
+        crate::supervisor::nonblocking(writer.as_raw_fd()).map_err(pipe_error)?;
 
         let json = json.to_vec();
         let stop = Arc::new(AtomicBool::new(false));

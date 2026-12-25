@@ -18,7 +18,7 @@ const PACKET: usize = 512;
 const PAYLOAD: usize = PACKET - 2;
 const CANCEL_DISPLAY_GRACE: Duration = Duration::from_millis(100);
 
-pub(super) fn nonblocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());

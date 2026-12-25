@@ -618,13 +618,6 @@ macro_rules! sync_case {
             ($body)();
         }
     };
-    ($name:ident, $body:expr) => {
-        #[test]
-        #[ignore = "P-08 sync; run unchanged cases against the v0.4.0 oracle"]
-        fn $name() {
-            ($body)();
-        }
-    };
 }
 
 sync_case!(

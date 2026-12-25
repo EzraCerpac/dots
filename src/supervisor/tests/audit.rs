@@ -105,13 +105,16 @@ fn audit_terminal_fence_recovers_and_bounds_the_reply() {
 }
 
 #[test]
-fn audit_ordinary_stage_requires_waitable_sigchld_before_spawn() {
-    const TEST: &str =
-        "supervisor::tests::audit::audit_ordinary_stage_requires_waitable_sigchld_before_spawn";
+fn audit_spawns_require_waitable_sigchld() {
+    const TEST: &str = "supervisor::tests::audit::audit_spawns_require_waitable_sigchld";
     const FLAG: &str = "DOTS_AUDIT_SIGCHLD";
     if let Some(path) = std::env::var_os(FLAG) {
         extern "C" fn does_not_reap(_: libc::c_int) {}
 
+        let path = Path::new(&path);
+        let ctx = fixture_context(path, false);
+        // The check must read the disposition at spawn, not at construction.
+        let detached = Supervisor::new(&ctx, Mode::Direct);
         let set = |handler, flags| {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = handler;
@@ -127,8 +130,6 @@ fn audit_ordinary_stage_requires_waitable_sigchld_before_spawn() {
             assert!(require_waitable_children().is_err());
         }
         set(does_not_reap as *const () as libc::sighandler_t, 0);
-        let path = Path::new(&path);
-        let ctx = fixture_context(path, false);
         let supervisor = Supervisor::new(&ctx, Mode::Direct);
         // A nonexistent executable cannot start a vulnerable or waitless child.
         let error = supervisor
@@ -141,6 +142,17 @@ fn audit_ordinary_stage_requires_waitable_sigchld_before_spawn() {
             .unwrap();
         assert!(error.to_string().contains("waitable child"), "{error}");
         assert!(supervisor.state().children.is_empty());
+
+        let marker = path.join("spawned");
+        let error = detached
+            .probe_detached(shell(": > \"$1\"", &[&marker]), Duration::from_secs(2))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("requires waitable child"),
+            "{error}"
+        );
+        assert!(!marker.exists());
+        assert!(detached.state().children.is_empty());
         return;
     }
     let fixture = tempfile::tempdir().unwrap();

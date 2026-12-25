@@ -45,6 +45,8 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash .github/scripts/classify-changes
+      - name: Test change classification and the ci check
+        run: ruby .github/scripts/test-check-ci.rb
       - id: tested
         if: github.ref_type == 'tag'
         run: |

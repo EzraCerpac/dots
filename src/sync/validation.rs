@@ -10,7 +10,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use serde::Deserialize;
 use toml_edit::{Document, DocumentMut, Item, Key, Table};
 
-use crate::{Env, config, process::Mise, run::Run};
+use crate::{config, process::Mise, run::Run};
 
 use super::dotfiles::ApplyPlan;
 use super::git::{Entry, Git, Tree, checked, invalid, local, oid, split};
@@ -206,15 +206,10 @@ pub(super) fn validate(
         return Err(invalid("merged configuration has no config.toml"));
     }
 
-    let mut vars = run.ctx().env.vars.clone();
-    vars.insert("DOTS_ROOT".into(), root.as_os_str().to_owned());
-    let env = Env {
-        vars,
-        cwd: root.clone(),
-    };
-    let selected_root = config::Root::resolve(&env).map_err(io::Error::other)?;
+    let env = &run.ctx().env;
+    let selected_root = config::Root::from_dir(env, &root).map_err(io::Error::other)?;
     let vars = config::Vars::read(&selected_root).map_err(io::Error::other)?;
-    let selection = config::selection::read(&selected_root, &env).map_err(io::Error::other)?;
+    let selection = config::selection::read(&selected_root, env).map_err(io::Error::other)?;
     let config = probe(run, &root, MiseProbe::ConfigList, true)?;
     #[derive(Deserialize)]
     struct Entry {
@@ -528,14 +523,9 @@ fn materialize_sources(
 }
 
 pub(super) fn overlay_environments(run: &Run<'_>, root: &Path) -> io::Result<String> {
-    let mut vars = run.ctx().env.vars.clone();
-    vars.insert("DOTS_ROOT".into(), root.as_os_str().to_owned());
-    let env = Env {
-        vars,
-        cwd: root.to_owned(),
-    };
-    let private = config::Root::resolve(&env).map_err(io::Error::other)?;
-    let selection = config::selection::read(&private, &env).map_err(io::Error::other)?;
+    let env = &run.ctx().env;
+    let private = config::Root::from_dir(env, root).map_err(io::Error::other)?;
+    let selection = config::selection::read(&private, env).map_err(io::Error::other)?;
     Ok(selection.active_environments())
 }
 
@@ -545,14 +535,10 @@ pub(super) fn command(
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
     preview: bool,
 ) -> io::Result<Command> {
-    let selected = if preview {
-        overlay_environments(run, root)?
-    } else {
-        config::selection::read(&run.ctx().root, &run.ctx().env)
-            .map_err(io::Error::other)?
-            .active_environments()
-    };
-    command_selected(run, root, args, &selected, preview)
+    let preview = preview
+        .then(|| overlay_environments(run, root))
+        .transpose()?;
+    command_selected(run, root, args, preview.as_deref())
 }
 
 pub(super) fn isolated_apply(run: &Run<'_>, root: &Path) -> io::Result<Command> {
@@ -560,35 +546,35 @@ pub(super) fn isolated_apply(run: &Run<'_>, root: &Path) -> io::Result<Command> 
         run,
         root,
         ["bootstrap", "dotfiles", "apply", "--yes"],
-        "",
-        true,
+        Some(""),
     )?;
     cmd.env("HOME", root).env("MISE_HISTORY_ENABLED", "0");
     Ok(cmd)
 }
 
+/// Preview commands take their selectors from the validation checkout. Live
+/// commands use the current selection, read when each one is built.
 fn command_selected(
     run: &Run<'_>,
     root: &Path,
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
-    selected: &str,
-    preview: bool,
+    preview: Option<&str>,
 ) -> io::Result<Command> {
     let mise = Mise::new(run.ctx()).map_err(io::Error::other)?;
     let mut argv = vec![OsString::from("-C"), root.as_os_str().to_owned()];
     argv.extend(args.into_iter().map(|arg| arg.as_ref().to_owned()));
-    let mut cmd = mise.command(argv).map_err(io::Error::other)?;
+    let mut cmd = mise.command_active(argv).map_err(io::Error::other)?;
     cmd.current_dir(root)
-        .env("MISE_ENV", selected)
         .env("MISE_CONFIG_DIR", root)
         .env("MISE_AUTO_INSTALL", "0")
         .env("MISE_EXEC_AUTO_INSTALL", "0")
         .stdin(Stdio::null());
-    if preview {
+    if let Some(environments) = preview {
         // The validation checkout has no user-provided global config discovery.
         // Retain the real HOME and selection so native rendering resolves paths
         // and machine overrides the same way it does after installation.
-        cmd.env("MISE_TRUSTED_CONFIG_PATHS", root)
+        cmd.env("MISE_ENV", environments)
+            .env("MISE_TRUSTED_CONFIG_PATHS", root)
             .env("MISE_NO_HOOKS", "1")
             .env_remove("MISE_GLOBAL_CONFIG_FILE")
             .env_remove("MISE_CONFIG_FILE")

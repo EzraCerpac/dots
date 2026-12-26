@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
@@ -141,6 +142,20 @@ impl<'a> Git<'a> {
         match self.run {
             Some(run) => run.probe_with_stdin(command, input),
             None => command.stdin(input).output(),
+        }
+    }
+
+    /// Stdout goes to `output`, so the returned one is empty.
+    pub fn output_into(
+        &self,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        input: Stdio,
+        output: &mut File,
+    ) -> io::Result<Output> {
+        let mut command = self.command(args)?;
+        match self.run {
+            Some(run) => run.probe_into(command, input, output),
+            None => command.stdin(input).stdout(output.try_clone()?).output(),
         }
     }
 

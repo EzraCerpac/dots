@@ -322,6 +322,33 @@ impl<'a> Supervisor<'a> {
         Pipes::take(&mut running.child)?.collect(&mut running)
     }
 
+    /// Like `probe`, but stdout goes to a file instead of memory.
+    pub(crate) fn probe_into(
+        &self,
+        mut command: Command,
+        input: Stdio,
+        output: &mut File,
+    ) -> io::Result<Output> {
+        command.stdin(input);
+        self.spawn_streams(&mut command, true);
+        let mut running = self.spawn(command, Placement::Probe, false)?;
+        let mut stderr = Vec::new();
+        let status =
+            Pipes::take(&mut running.child)?.pump(&mut running, false, |index, bytes| {
+                if index == 0 {
+                    output.write_all(bytes)
+                } else {
+                    stderr.extend_from_slice(bytes);
+                    Ok(())
+                }
+            })?;
+        Ok(Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+
     pub(crate) fn probe_detached(
         &self,
         mut command: Command,

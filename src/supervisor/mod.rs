@@ -162,6 +162,8 @@ impl Shutdown {
 #[derive(Clone, Copy)]
 struct ProbeBudget {
     deadline: Instant,
+    idle: Option<Duration>,
+    last_bytes: Instant,
     received: bool,
     shutdown: Option<Shutdown>,
     stop: Option<ProbeStop>,
@@ -178,6 +180,8 @@ impl ProbeBudget {
     fn new(deadline: Instant) -> Self {
         Self {
             deadline,
+            idle: None,
+            last_bytes: Instant::now(),
             received: false,
             shutdown: None,
             stop: None,
@@ -326,6 +330,7 @@ impl<'a> Supervisor<'a> {
         &self,
         mut command: Command,
         limit: Duration,
+        idle: Option<Duration>,
     ) -> io::Result<Output> {
         let deadline = Instant::now().checked_add(limit).ok_or_else(|| {
             io::Error::new(
@@ -336,7 +341,10 @@ impl<'a> Supervisor<'a> {
         command.stdin(Stdio::null());
         self.spawn_streams(&mut command, true);
         let mut running = self.spawn(command, Placement::DetachedProbe(deadline), false)?;
-        running.budget = Some(ProbeBudget::new(deadline));
+        running.budget = Some(ProbeBudget {
+            idle,
+            ..ProbeBudget::new(deadline)
+        });
         let result = Pipes::take(&mut running.child)
             .and_then(|pipes| pipes.collect_limited(&mut running, PROBE_OUTPUT_LIMIT));
         let expired = matches!(
@@ -783,7 +791,11 @@ impl Running<'_> {
         if let Some(budget) = &mut self.budget {
             budget.cancelled = state.cancel.is_some();
             if !budget.received && budget.shutdown.is_none() && !budget.cancelled {
-                if Instant::now() >= budget.deadline {
+                if Instant::now() >= budget.deadline
+                    || budget
+                        .idle
+                        .is_some_and(|idle| budget.last_bytes.elapsed() >= idle)
+                {
                     budget.stop.get_or_insert(ProbeStop::Deadline);
                 }
                 if budget.stop.is_some() {
@@ -936,6 +948,13 @@ impl Running<'_> {
             ))
         } else {
             Ok(Some(status))
+        }
+    }
+
+    /// Unlike `output_progress`, a pipe reaching EOF does not count.
+    fn received_bytes(&mut self) {
+        if let Some(budget) = &mut self.budget {
+            budget.last_bytes = Instant::now();
         }
     }
 

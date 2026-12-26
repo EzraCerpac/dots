@@ -204,7 +204,17 @@ impl<'a> Run<'a> {
         cmd: ChildCommand,
         budget: std::time::Duration,
     ) -> io::Result<Output> {
-        self.supervisor.probe_detached(cmd, budget)
+        self.supervisor.probe_detached(cmd, budget, None)
+    }
+
+    /// Like [`Self::probe_detached`], but also stop after `idle` without output.
+    pub(crate) fn probe_detached_while_active(
+        &self,
+        cmd: ChildCommand,
+        budget: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> io::Result<Output> {
+        self.supervisor.probe_detached(cmd, budget, Some(idle))
     }
 
     pub fn change(&self, id: StageId, change: Change) {

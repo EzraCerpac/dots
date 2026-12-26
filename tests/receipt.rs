@@ -540,12 +540,26 @@ fn unchanged_latest_receipt_is_checkout_local() {
         &["latest-receipt-entry", "+payload remains in Git"],
     );
     // An unreachable/deleted revision is a valid reason for replay to omit
-    // a patch. The endpoint is a loose object made by this fixture alone.
-    let object = f
-        .root
-        .join(".git/objects")
-        .join(&endpoint[..2])
-        .join(&endpoint[2..]);
+    // a patch. Unpack fetched packs so this fixture can delete the endpoint alone.
+    let objects = f.root.join(".git/objects");
+    for entry in fs::read_dir(objects.join("pack")).unwrap() {
+        let pack = entry.unwrap().path();
+        if pack
+            .extension()
+            .is_some_and(|extension| extension == "pack")
+        {
+            let moved = f.fixture.join("moved.pack");
+            fs::rename(&pack, &moved).unwrap();
+            fs::remove_file(pack.with_extension("idx")).unwrap();
+            succeeded(
+                f.git_command(&f.root, &["unpack-objects", "-q"])
+                    .stdin(fs::File::open(moved).unwrap())
+                    .output()
+                    .unwrap(),
+            );
+        }
+    }
+    let object = objects.join(&endpoint[..2]).join(&endpoint[2..]);
     fs::remove_file(object).unwrap();
     fs::remove_file(&capture).unwrap();
     let terminal = f.terminal(f.dots(&f.root, &["sync", "--last"]));

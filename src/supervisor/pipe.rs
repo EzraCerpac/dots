@@ -581,6 +581,7 @@ impl Pipes {
                     // A new EOF can complete the probe as surely as new bytes.
                     progressed = true;
                     if count != 0 {
+                        running.received_bytes();
                         if !running.discard_capture()
                             && let Err(error) = record(index, &bytes[..count])
                         {

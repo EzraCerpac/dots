@@ -21,7 +21,7 @@ struct Status {
     files: Vec<Target>,
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize)]
 struct Target {
     target: PathBuf,
     source: Option<PathBuf>,
@@ -30,6 +30,9 @@ struct Target {
     permissions: Option<String>,
     #[serde(default)]
     omitted: usize,
+    /// What mise found at the target, not part of its declaration.
+    #[serde(default)]
+    state: String,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq)]
@@ -1015,6 +1018,7 @@ impl Copies {
                     tree,
                     &path,
                     target,
+                    &resolved,
                     &filesystem,
                     &observed,
                     &sealed_sources,
@@ -1086,6 +1090,7 @@ impl Copies {
         tree: &Tree,
         path: &Path,
         target: &Target,
+        resolved: &Resolved<'_>,
         filesystem: &Dir,
         observed: &BTreeMap<PathBuf, Image>,
         sealed_sources: &BTreeSet<PathBuf>,
@@ -1144,35 +1149,50 @@ impl Copies {
             return Ok(false);
         }
         validated.check_overlay_locals()?;
-        let mut command = validation::command(
-            run,
-            git.root(),
-            [
-                "bootstrap",
-                "dotfiles",
-                "apply",
-                "--yes",
-                "--",
-                utf8(&target.target)?,
-            ],
-            false,
-        )?;
-        command
-            .env("DOTS_ROOT", git.root())
-            .env("MISE_NO_HOOKS", "1")
-            .env(
-                "MISE_ENV",
-                reload.map_or(validated.apply.selectors.as_str(), |queue| {
-                    queue.selectors.as_str()
-                }),
-            );
-        if hook_failed(
-            receipt,
-            "mise dotfile apply failed",
-            COPY_ACTION,
-            run.probe(command).map(|output| output.status),
-        ) {
-            return Ok(false);
+        // Skip the one apply that cannot change anything: an ungrouped link
+        // that names its source exactly, while that source exists. Status
+        // rules out a declaration that wants a relative link instead. Other
+        // modes, and groups, render, record or clean up what it cannot show.
+        let linked = target.mode == "symlink"
+            && target.state == "applied"
+            && resolved.group.is_none()
+            && resolved
+                .definition
+                .is_some_and(|(_, item)| fixed_source(item))
+            && target
+                .effective_source()
+                .is_some_and(|source| current == Image::Link(source.into()) && source.exists());
+        if !linked {
+            let mut command = validation::command(
+                run,
+                git.root(),
+                [
+                    "bootstrap",
+                    "dotfiles",
+                    "apply",
+                    "--yes",
+                    "--",
+                    utf8(&target.target)?,
+                ],
+                false,
+            )?;
+            command
+                .env("DOTS_ROOT", git.root())
+                .env("MISE_NO_HOOKS", "1")
+                .env(
+                    "MISE_ENV",
+                    reload.map_or(validated.apply.selectors.as_str(), |queue| {
+                        queue.selectors.as_str()
+                    }),
+                );
+            if hook_failed(
+                receipt,
+                "mise dotfile apply failed",
+                COPY_ACTION,
+                run.probe(command).map(|output| output.status),
+            ) {
+                return Ok(false);
+            }
         }
         if previous_copy.is_some() {
             self.state.known.remove(path);
@@ -2054,6 +2074,21 @@ fn variants(item: &Item) -> impl Iterator<Item = &toml_edit::InlineTable> {
         .into_iter()
         .flatten()
         .filter_map(toml_edit::Value::as_inline_table)
+}
+
+/// Whether mise takes the declared source as written. It derives an omitted
+/// one from `dotfiles.root`, which may be a template that an earlier apply or
+/// the reload profile changes, and it renders the target of a variant.
+fn fixed_source(item: &Item) -> bool {
+    item.as_table_like().is_some_and(|entry| {
+        entry
+            .iter()
+            .all(|(key, _)| matches!(key, "source" | "mode" | "variants" | "depends"))
+    }) && item
+        .get("source")
+        .and_then(Item::as_str)
+        .is_some_and(|source| !source.contains('{'))
+        && variants(item).all(|variant| !variant.contains_key("target"))
 }
 
 fn omit_permissions(item: &mut Item) {

@@ -3258,6 +3258,28 @@ impl<'a> Machine<'a> {
         dots_zero(&mut self.dots(&["--verbose", "sync"]))
     }
 
+    /// Sync, and name each target that got a native apply of its own.
+    fn sync_applies(&self) -> Vec<String> {
+        let calls = self.state.join("applies");
+        let wrapper = self.state.join("mise-applies");
+        put(&calls, "");
+        script(
+            &wrapper,
+            &format!(
+                "case \"$*\" in *' dotfiles apply --yes -- '*) for target; do :; done; echo \"$target\" >> {calls};; esac\nexec {mise} \"$@\"",
+                calls = sh(&calls),
+                mise = sh(&self.mise),
+            ),
+        );
+        let receipt = dots_zero(
+            self.dots(&["--verbose", "sync"])
+                .env("DOTS_MISE_BIN", &wrapper),
+        );
+        absent(&receipt, "not pushed");
+        absent(&receipt, "rerun dots sync");
+        read(&calls).lines().map(str::to_owned).collect()
+    }
+
     fn replay(&self) -> String {
         dots_zero(&mut self.dots(&["--plain", "sync", "--last"]))
     }
@@ -3812,6 +3834,157 @@ copies_case!(
         assert_eq!(read(&a.home.join(".rendered")), "next template\n");
         assert_eq!(read(&a.home.join(".dependent")), "local edit\n");
         assert_eq!(read(&a.home.join(".consumer")), "sync update\n");
+    }
+);
+
+copies_case!(
+    active new_native_apply_is_skipped_only_for_links_already_in_place,
+    false,
+    |_f, a, _b, config| {
+        let grouped = format!(
+            "{config}\n[dotfile_groups.fixture]\nroot = \"package\"\ntarget = \"~/.grouped\"\nmode = \"symlink\"\n\n[settings.dotfiles]\nroot = {:?}\n",
+            a.root.to_str().unwrap()
+        );
+        a.source("package/leaf", "leaf\n");
+        a.source("config.toml", &grouped);
+        a.sync();
+        // Applying a group's link also records that the group owns it.
+        assert_eq!(a.sync_applies(), ["~/.grouped", "~/.rendered"]);
+
+        a.source("link.txt", "linked again\n");
+        assert_eq!(a.sync_applies(), ["~/.grouped", "~/.rendered"]);
+        let linked = a.home.join(".linked");
+        assert_eq!(read(&linked), "linked again\n");
+
+        fs::remove_file(&linked).unwrap();
+        assert_eq!(a.sync_applies(), ["~/.grouped", "~/.linked", "~/.rendered"]);
+        assert!(fs::read_link(&linked).unwrap().is_absolute());
+
+        a.source(
+            "config.toml",
+            grouped.replace("\"link.txt\",", "\"link.txt\", relative = true,"),
+        );
+        assert_eq!(a.sync_applies(), ["~/.grouped", "~/.linked", "~/.rendered"]);
+        assert!(fs::read_link(&linked).unwrap().is_relative());
+        assert_eq!(read(&linked), "linked again\n");
+    }
+);
+
+copies_case!(
+    active new_link_follows_a_root_that_an_earlier_target_changes,
+    false,
+    |_f, a, _b, config| {
+        let marker = a.home.join(".marker");
+        let declare = |entries: &str| {
+            a.source(
+                "config.toml",
+                format!(
+                    "{config}{entries}\n[settings.dotfiles]\nroot = \"{{{{ mise_config_dir }}}}/{{% if '{}' is exists %}}secondary{{% else %}}primary{{% endif %}}\"\n",
+                    marker.display()
+                ),
+            );
+            a.sync()
+        };
+        a.source("primary/.implied", "primary\n");
+        a.source("secondary/.implied", "secondary\n");
+        declare("\"~/.implied\" = { mode = \"symlink\" }\n");
+        assert_eq!(read(&a.home.join(".implied")), "primary\n");
+        let receipt = declare(
+            "\"~/.implied\" = { mode = \"symlink\", depends = [\"~/.marker\"] }\n\"~/.marker\" = { content = \"\" }\n",
+        );
+        assert!(marker.exists(), "{receipt}");
+        assert_eq!(read(&a.home.join(".implied")), "secondary\n");
+    }
+);
+
+copies_case!(
+    active new_link_missing_its_source_under_the_reload_profile_is_reported,
+    false,
+    |_f, a, _b, config| {
+        a.source("laptop,host-fixture/.implied", "implied\n");
+        a.source(
+            "config.toml",
+            format!(
+                "{config}\"~/.implied\" = {{ mode = \"symlink\" }}\n\n[settings.dotfiles]\nroot = \"{{{{ mise_config_dir }}}}/{{{{ env.MISE_ENV }}}}\"\n"
+            ),
+        );
+        let receipt = a.sync();
+        assert!(a.home.join(".implied").exists(), "{receipt}");
+        a.source(
+            "config.local.toml",
+            "[history.reload]\n\"~/.unused\" = \":\"\n",
+        );
+        has(&a.sync(), "mise dotfile apply failed");
+    }
+);
+
+copies_case!(
+    active new_template_is_rendered_in_the_apply_environment,
+    true,
+    |_f, a, _b, _config| {
+        a.source(
+            "template.tera",
+            "{{ get_env(name='MISE_NO_HOOKS', default='unset') }}\n",
+        );
+        // Outside sync, the template renders as sync's status reads it.
+        a.deploy();
+        assert_eq!(read(&a.home.join(".rendered")), "0\n");
+        a.sync();
+        assert_eq!(read(&a.home.join(".rendered")), "1\n");
+    }
+);
+
+copies_case!(
+    active new_link_whose_source_this_sync_removed_is_reported,
+    false,
+    |_f, a, _b, config| {
+        let config = format!("{config}\"~/.b\" = {{ source = \"~/.a\", mode = \"symlink\" }}\n");
+        a.target(".a", "source\n");
+        a.source("config.toml", &config);
+        a.sync();
+        assert_eq!(read(&a.home.join(".b")), "source\n");
+        a.source(
+            "config.toml",
+            format!("{config}\"~/.a\" = {{ mode = \"absent\" }}\n"),
+        );
+        let receipt = a.sync();
+        assert!(!a.home.join(".a").exists(), "{receipt}");
+        has(&receipt, "mise dotfile apply failed");
+    }
+);
+
+copies_case!(
+    active new_template_sees_a_directory_pruned_for_an_applied_absent_target,
+    false,
+    |_f, a, _b, config| {
+        let directory = a.home.join(".parent");
+        a.source(
+            "consumer.tera",
+            format!(
+                "{{% if {:?} is dir %}}present{{% else %}}pruned{{% endif %}}\n",
+                directory.to_str().unwrap()
+            ),
+        );
+        let declare = |target: &str| {
+            a.source(
+                "config.toml",
+                format!(
+                    "{config}\"~/.parent/file\" = {{ {target} }}\n\"~/.consumer\" = {{ source = \"consumer.tera\", mode = \"template\", depends = [\"~/.parent/file\"] }}\n"
+                ),
+            );
+            a.sync();
+        };
+        declare("content = \"created\"");
+        // An unmanaged neighbour keeps mise from removing the directory it
+        // made until a later apply, when the target itself is long gone.
+        a.target(".parent/neighbour", "");
+        declare("mode = \"absent\"");
+        assert!(!directory.join("file").exists());
+        assert_eq!(read(&a.home.join(".consumer")), "present\n");
+        fs::remove_file(directory.join("neighbour")).unwrap();
+        a.sync();
+        assert!(!directory.exists());
+        assert_eq!(read(&a.home.join(".consumer")), "pruned\n");
     }
 );
 

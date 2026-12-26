@@ -141,9 +141,10 @@ impl Session<'_> {
         let mut load = [0.0; 3];
         let count = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) }.max(0) as usize;
         format!(
-            "fixture launch markers (elapsed ms): {:?}, session processes (pid, group, stopped, name): {members:?}, host load: {:?}",
+            "fixture launch markers (elapsed ms): {:?}, session processes (pid, group, stopped, name): {members:?}, host load: {:?}, Bash stderr: {:?}",
             self.fixture.launch_times(),
             &load[..count],
+            fs::read_to_string(self.fixture.control.join("bash-stderr")).unwrap_or_default(),
         )
     }
 }
@@ -178,6 +179,15 @@ impl Drop for Session<'_> {
 const SHELL_PROMPT: &str = "fixture-shell> ";
 const JOB: &str = r#"bash -c 'printf "%s\n" "$$" > "$DIRECT_DIR/dots-pid"; exec "$DIRECT_DOTS" test "$DIRECT_CASE"'"#;
 const OBSERVE_JOB: &str = r#"bash -c 'printf "%s\n" "$$" > "$DIRECT_DIR/dots-pid"; DIRECT_ROLE=observe exec "$DIRECT_EXE" --exact new_foreground_ctrl_c_observation_without_witness --nocapture'"#;
+/// Run a job in the foreground with Bash's own stderr in a file.
+/// On macOS, Bash's forked child can fail its `setpgid` with EPERM although its
+/// group is already right, and reports that before it takes the terminal.
+/// Under TOSTOP, writing that message to the terminal stops the job before exec.
+/// The job itself gets the original stderr back, and no extra descriptor.
+fn foreground_job(job: &str) -> String {
+    format!(r#"{{ {job} 2>&3 3>&-; }} 3>&2 2>"$DIRECT_DIR/bash-stderr""#)
+}
+
 const RESULT: &str = r#"printf '\nshell-result:%s\n' "$?""#;
 
 struct Terminal<'a> {
@@ -318,7 +328,7 @@ impl<'a> Terminal<'a> {
     }
 
     fn start_foreground(&mut self) {
-        self.line(&format!("{JOB}; {RESULT}"));
+        self.line(&format!("{}; {RESULT}", foreground_job(JOB)));
     }
 
     fn verify_original_tty(&self, child: &Identity, redirected_stdout: bool) {
@@ -371,6 +381,14 @@ impl<'a> Terminal<'a> {
         self.line("printf '\\nshell-can-read\\n'");
         self.expect(&format!("{newline}shell-can-read{newline}"));
         self.assert_observer_gone();
+    }
+
+    /// Bash's own stop notice is in its stderr file, so ask for its job table.
+    fn expect_stopped_job(&mut self) {
+        self.expect(SHELL_PROMPT);
+        self.line("jobs");
+        self.expect("Stopped");
+        self.expect(SHELL_PROMPT);
     }
 
     fn resume_job(&mut self, dots: Pid, stage: Pid) {
@@ -573,7 +591,8 @@ fn unchanged_native_sudo_prompt_uses_original_tty_without_echo() {
         let fixture = Fixture::new();
         let mut terminal = Terminal::start(&fixture, "sudo", true);
         if redirected_stdout {
-            terminal.line(&format!("{JOB} >\"$DIRECT_DIR/stdout\"; {RESULT}"));
+            let job = foreground_job(&format!("{JOB} >\"$DIRECT_DIR/stdout\""));
+            terminal.line(&format!("{job}; {RESULT}"));
         } else {
             terminal.start_foreground();
         }
@@ -612,7 +631,7 @@ fn new_foreground_ctrl_c_observation_without_witness() {
     ] {
         let fixture = Fixture::new();
         let mut terminal = Terminal::start(&fixture, case, true);
-        terminal.line(&format!("{OBSERVE_JOB}; {RESULT}"));
+        terminal.line(&format!("{}; {RESULT}", foreground_job(OBSERVE_JOB)));
         terminal.expect(PROMPT);
         let child = terminal.session.identity("stage");
         terminal.verify_original_tty(&child, false);
@@ -727,15 +746,14 @@ fn new_terminal_ctrl_z_and_shell_fg_stop_and_resume_dots_and_stage_group() {
     let mut terminal = Terminal::start(&fixture, "suspend", true);
     // Leave the foreground command alone on this line. Bash must regain the
     // terminal when its job stops, then resume that same job with builtin fg.
-    terminal.line(JOB);
+    terminal.line(&foreground_job(JOB));
     terminal.expect(PROMPT);
     let stage = terminal.session.identity("stage");
     let grandchild = terminal.session.identity("grandchild");
     terminal.observe_foreground_group(&stage, Some(&grandchild));
     let dots = terminal.dots_pid();
     terminal.send(b"\x1a");
-    terminal.expect("Stopped");
-    terminal.expect(SHELL_PROMPT);
+    terminal.expect_stopped_job();
     wait_for(
         "dots and both original child processes to be stopped",
         || {
@@ -948,7 +966,7 @@ fn new_ignored_ctrl_c_survives_ctrl_z_and_bash_fg_with_cancelled_status() {
     for (case, code) in [("cancel-suspend-zero", 130), ("cancel-suspend-23", 23)] {
         let fixture = Fixture::new();
         let mut terminal = Terminal::start(&fixture, case, true);
-        terminal.line(JOB);
+        terminal.line(&foreground_job(JOB));
         terminal.expect(PROMPT);
         let stage = terminal.session.identity("stage");
         let dots = terminal.dots_pid();
@@ -970,8 +988,7 @@ fn new_ignored_ctrl_c_survives_ctrl_z_and_bash_fg_with_cancelled_status() {
             || stopped(dots).then_some(()),
             || terminal.session.launch_details(),
         );
-        terminal.expect("Stopped");
-        terminal.expect(SHELL_PROMPT);
+        terminal.expect_stopped_job();
 
         terminal.resume_job(dots, stage.pid);
         terminal.complete_resumed_read(&stage, code);

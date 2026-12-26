@@ -3463,6 +3463,12 @@ fn guarded_hooks(only_copy: bool) {
 }
 
 sync_case!(
+    active unchanged_guarded_copy_only_runs_between_real_mise_hooks,
+    || {
+        guarded_hooks(true);
+    }
+);
+sync_case!(
     active unchanged_mixed_guarded_copies_run_between_real_mise_hooks,
     || {
         guarded_hooks(false);

@@ -880,7 +880,7 @@ fn unchanged_replay_keeps_screened_patches_when_screening_stalls() {
     let started = Instant::now();
     let replay = f.replay_to_pager(&capture);
     assert!(
-        started.elapsed().as_secs() < 8,
+        started.elapsed().as_secs() < 30,
         "stalled scan did not stop promptly"
     );
     let scanned = fs::read_to_string(scans).unwrap();

@@ -382,4 +382,19 @@ mod tests {
             BTreeMap::from([("tool".to_owned(), "2, 3".to_owned())])
         );
     }
+
+    #[test]
+    fn fully_revision_pinned_tools_are_excluded() {
+        let tools = serde_json::from_str(
+            r#"{
+            "pinned":[{"version":"123abc","requested_version":"rev:123abc"}],
+            "ordinary":[{"version":"1.2","requested_version":"1"}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            upgrade_args(&tools),
+            ["upgrade", "--no-prune", "--exclude", "pinned"]
+        );
+    }
 }

@@ -606,3 +606,15 @@ impl Pipes {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_new_eof_counts_as_progress_once() {
+    let (read, writer) = io::pipe().unwrap();
+    let mut stream = Stream::new(read, libc::STDOUT_FILENO).unwrap();
+    let mut bytes = [0; 1];
+    assert_eq!(stream.read(&mut bytes).unwrap(), None);
+    drop(writer);
+    assert_eq!(stream.read(&mut bytes).unwrap(), Some(0));
+    assert_eq!(stream.read(&mut bytes).unwrap(), None);
+}

@@ -1243,6 +1243,18 @@ fn saved_sync_receipt(fixture: &Fixture) -> Option<Value> {
 }
 
 #[test]
+fn new_up_embedded_sync_local_only_does_not_emit_or_save_receipt() {
+    let fixture = Fixture::new();
+    seed_sync_fixture(&fixture);
+    sync_fixture_git(&fixture, &["branch", "-m", "main"]);
+    let report = update_sync_evidence(&fixture, 0);
+    assert_eq!(report["stages"][1]["outcome"], "skipped");
+    assert_eq!(report["stages"][1]["issues"], serde_json::json!([]));
+    assert!(saved_sync_receipt(&fixture).is_none());
+    assert_eq!(fixture.calls().matches("checkpoint inventory").count(), 2);
+}
+
+#[test]
 fn new_up_embedded_sync_records_load_problem_once_and_continues() {
     let fixture = Fixture::new();
     fixture.write(

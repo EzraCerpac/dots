@@ -455,7 +455,7 @@ fn new_status_records_loss_of_its_executable_during_program_probes() {
     let world = World::new();
     minimal(&world, "");
     let binary = world.home().join("private-dots");
-    fs::copy(world.dots().get_program(), &binary).unwrap();
+    support::stage_executable(world.dots().get_program(), &binary).unwrap();
     let mise = world.home().join("mise");
     script(&mise, r#"/bin/rm "$HOME/private-dots" && echo 2026.11.9"#);
     let status = output(

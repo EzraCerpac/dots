@@ -725,6 +725,26 @@ fn new_backup_refusal_names_escaped_path_and_checkpoint() {
 }
 
 #[test]
+fn new_current_unencrypted_declaration_stops_before_preflight() {
+    let history = History::new();
+    history.configure(Some(false), true);
+    let old = history.save();
+    let (mut backup, trace) = history.observed_backup();
+    let refused = backup.output().unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    let trace = fs::read_to_string(trace).unwrap_or_else(|error| {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        String::new()
+    });
+    assert!(
+        trace.is_empty(),
+        "unexpected Git network commands {trace:?}"
+    );
+    assert_eq!(history.tip(&history.store, "refs/heads/main"), old);
+    history.empty_remote(&old);
+}
+
+#[test]
 fn new_split_routes_refuse_before_any_remote_contact() {
     let history = History::new();
     history.configure(Some(true), true);

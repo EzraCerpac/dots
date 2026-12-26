@@ -82,6 +82,11 @@ fn seams_cli_grammar_and_config_boundary() {
         "dots COMMAND --help",
     );
     assert_diagnostic(
+        invoke(&world, cwd, &["missing", "--help"]),
+        2,
+        "unknown command",
+    );
+    assert_diagnostic(
         invoke(&world, cwd, &["--plain", "update", "--verbose"]),
         2,
         "cannot be combined",

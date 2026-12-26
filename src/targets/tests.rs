@@ -568,5 +568,24 @@ fn unknown_ownership_does_not_block_a_declaration_only_operation() {
     targets.add_ownership(&markers, &dir.path().join("Applications"), false);
     targets.finish(|_| None);
 
+    assert_eq!(targets.ownership_error().unwrap().path, invalid);
+    assert_eq!(targets.resolve("codex-bar", false), Resolution::None(None));
+    assert_eq!(
+        targets.resolve("codex-bar", true),
+        Resolution::None(Some("github:example/codexbar".into()))
+    );
+    assert!(
+        one(&targets, "github:example/codexbar", false)
+            .ownership_error
+            .is_some()
+    );
+    assert_eq!(
+        one(&targets, "github:example/codexbar", true)
+            .declarations
+            .len(),
+        1
+    );
     assert!(one(&targets, "fd", false).ownership_error.is_none());
+    assert!(values(&targets, "codex", &[], false).is_empty());
+    assert_eq!(values(&targets, "codex", &[], true), ["codexbar"]);
 }

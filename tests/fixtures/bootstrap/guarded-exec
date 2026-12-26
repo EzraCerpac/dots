@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+. "$P05_FIXTURE_GUARD"
+exec "$@"

@@ -1,0 +1,37 @@
+#!/bin/sh
+. "$P05_FIXTURE_GUARD"
+if [ "$1" = "--quiet" ]; then exec "$REAL_MISE" "$@"; fi
+while [ "$1" = "-C" ] || [ "$1" = "-E" ]; do shift 2; done
+case "$*" in
+    "bootstrap dotfiles paths --json") printf '{"entries":[]}'; exit 0 ;;
+    "bootstrap packages status --json"|ls*"--json") printf '{}'; exit 0 ;;
+esac
+case "$1 ${2-}" in
+    "--quiet --no-config"|"config get"|"config set")
+        exec "$REAL_MISE" "$@" ;;
+    "exec --")
+        if [ "${FIXTURE_REAL_EXEC:-0}" = 1 ]; then exec "$REAL_MISE" "$@"; fi
+        shift 2
+        case "$*" in
+          *lib/source-repo.mjs*) exit 0 ;;
+          uv\ *) exit 0 ;;
+          *tasks/restore*) exit "${FIXTURE_RESTORE_STATUS:-7}" ;;
+          *bootstrap/enroll-history*) exit 3 ;;
+        esac
+        exec "$@" ;;
+    "bootstrap remote")
+        printf '%s\n' "$@" ;;
+    "bootstrap services")
+        [ "$MISE_HISTORY_ENABLED" = 0 ] && [ -f "$MISE_GLOBAL_CONFIG_FILE" ] || exit 95
+        "$REAL_MISE" bootstrap services status --json
+        ;;
+    "bootstrap "*)
+        [ "${NATIVE_FIXTURE_STATUS:-0}" -eq 0 ] || exit "$NATIVE_FIXTURE_STATUS"
+        if [ -n "${NATIVE_FIXTURE_CALLBACK:-}" ]; then
+            exec "$NATIVE_FIXTURE_CALLBACK" bootstrap complete
+        fi
+        printf '%s\n' "$@" ;;
+    "dot status") printf '{"history":{"watcher":"stopped"}}';;
+    "which "*) exit 1 ;;
+esac
+exit 0

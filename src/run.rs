@@ -196,6 +196,16 @@ impl<'a> Run<'a> {
         self.supervisor.probe(cmd, input, false)
     }
 
+    /// Capture a probe whose stdout can be too large to hold in memory.
+    pub(crate) fn probe_into(
+        &self,
+        cmd: ChildCommand,
+        input: Stdio,
+        output: &mut std::fs::File,
+    ) -> io::Result<Output> {
+        self.supervisor.probe_into(cmd, input, output)
+    }
+
     /// Capture a noninteractive command in an owned session with a result deadline.
     ///
     /// A pending OS exec handshake and mandatory cleanup can delay the return.

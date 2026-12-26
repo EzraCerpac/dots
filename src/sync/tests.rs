@@ -657,6 +657,178 @@ fn ordinary_crlf_sources_deploy_as_checked_out() {
 }
 
 #[test]
+fn unchanged_copies_do_not_add_git_processes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (fixture, mut ctx) = shared_mise_fixture(
+        "[dotfiles]\n'~/one' = { mode = 'copy', source = 'one' }\n'~/tree' = { mode = 'copy', source = 'tree' }\n",
+    );
+    let world = fixture.path().canonicalize().unwrap();
+    let root = ctx.root.path().to_owned();
+    let add_leaves = |ctx: &Ctx, leaves: std::ops::Range<usize>| {
+        for leaf in leaves {
+            fs::write(root.join(format!("tree/leaf {leaf}")), format!("{leaf}\n")).unwrap();
+        }
+        let git = Git::new(ctx, &root);
+        git.get(["add", "."]).unwrap();
+        fixture_commit(&git, "copies");
+    };
+    fs::write(root.join("one"), "one\n").unwrap();
+    fs::create_dir(root.join("tree")).unwrap();
+    add_leaves(&ctx, 0..1);
+
+    let path = ctx.env.get("PATH").unwrap().to_owned();
+    let git = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .unwrap();
+    let (bin, log) = (world.join("counted"), world.join("git-calls"));
+    fs::create_dir(&bin).unwrap();
+    fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\necho >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            git.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
+    ctx.env
+        .vars
+        .insert("PATH".into(), std::env::join_paths(paths).unwrap());
+
+    let calls = || {
+        let receipt = shared_mise_sync(&ctx);
+        assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
+        fs::write(&log, "").unwrap();
+        let receipt = shared_mise_sync(&ctx);
+        assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
+        fs::read(&log).unwrap().len()
+    };
+    let few = calls();
+    assert_ne!(few, 0);
+    add_leaves(&ctx, 1..9);
+    assert_eq!(calls(), few);
+    let last = fs::read(world.join("home/tree/leaf 8")).unwrap();
+    assert_eq!(last, b"8\n");
+}
+
+#[test]
+fn failing_filter_stops_the_sync_and_keeps_both_copies() {
+    let (fixture, ctx) =
+        shared_mise_fixture("[dotfiles]\n'~/copied' = { mode = 'copy', source = 'source' }\n");
+    let git = Git::new(&ctx, ctx.root.path());
+    let source = git.root().join("source");
+    let copied = fixture.path().join("home/copied");
+    fs::write(git.root().join(".gitattributes"), "source filter=fx\n").unwrap();
+    fs::write(&source, "shared\n").unwrap();
+    git.get(["config", "filter.fx.smudge", "cat"]).unwrap();
+    git.get(["config", "filter.fx.required", "true"]).unwrap();
+    git.get(["config", "filter.fx.clean", "cat"]).unwrap();
+    git.get(["add", "."]).unwrap();
+    fixture_commit(&git, "filtered source fixture");
+    let receipt = shared_mise_sync(&ctx);
+    assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
+
+    git.get(["config", "filter.fx.smudge", "exit 3"]).unwrap();
+    for (deployed, diagnostic) in [
+        ("shared\n", "Merged configuration failed validation"),
+        ("edited\n", "Could not inspect deployed copies"),
+    ] {
+        fs::write(&copied, deployed).unwrap();
+        let receipt = shared_mise_sync(&ctx);
+        assert!(
+            matches!(receipt.issues.as_slice(), [issue] if issue.diagnostic.contains(diagnostic)),
+            "{:?}",
+            receipt.issues
+        );
+        assert!(receipt.shared.is_empty());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "shared\n");
+        assert_eq!(fs::read_to_string(&copied).unwrap(), deployed);
+    }
+
+    git.get(["config", "filter.fx.smudge", "cat"]).unwrap();
+    let receipt = shared_mise_sync(&ctx);
+    assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
+    assert_eq!(fs::read_to_string(&source).unwrap(), "edited\n");
+}
+
+#[test]
+fn unstable_filter_cannot_replace_an_edited_source() {
+    let (fixture, ctx) =
+        shared_mise_fixture("[dotfiles]\n'~/tree' = { mode = 'copy', source = 'tree' }\n");
+    let git = Git::new(&ctx, ctx.root.path());
+    let source = git.root().join("tree/leaf");
+    fs::create_dir(git.root().join("tree")).unwrap();
+    fs::write(&source, "shared\n").unwrap();
+    fs::write(git.root().join(".gitattributes"), "tree/* filter=fx\n").unwrap();
+    git.get(["config", "filter.fx.clean", "cat"]).unwrap();
+    git.get(["add", "."]).unwrap();
+    fixture_commit(&git, "unstable filter fixture");
+    // A native deployment leaves no digest for the leaf of a directory copy.
+    native_dotfile_apply(&ctx);
+    let copied = fixture.path().join("home/tree/leaf");
+    assert_eq!(fs::read(&copied).unwrap(), b"shared\n");
+
+    fs::write(&copied, "copy edit\n").unwrap();
+    fs::write(&source, "source edit\n").unwrap();
+    let seen = fixture.path().join("seen");
+    let smudge = format!(
+        "if test -e '{0}'; then echo source edit; else : > '{0}'; echo first; fi",
+        seen.display()
+    );
+    git.get(["config", "filter.fx.smudge", &smudge]).unwrap();
+    let receipt = shared_mise_sync(&ctx);
+    assert!(seen.exists());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "source edit\n");
+    assert_eq!(fs::read_to_string(&copied).unwrap(), "copy edit\n");
+    assert!(
+        receipt.issues[0]
+            .diagnostic
+            .contains("Both the copy and source changed"),
+        "{:?}",
+        receipt.issues
+    );
+}
+
+#[test]
+fn cancellation_stops_a_directory_copy_between_leaves() {
+    let (fixture, ctx) =
+        shared_mise_fixture("[dotfiles]\n'~/tree' = { mode = 'copy', source = 'tree' }\n");
+    let git = Git::new(&ctx, ctx.root.path());
+    let write = |text: &str| {
+        for leaf in ["a", "b"] {
+            fs::write(git.root().join("tree").join(leaf), text).unwrap();
+        }
+        git.get(["add", "."]).unwrap();
+        fixture_commit(&git, text);
+    };
+    fs::create_dir(git.root().join("tree")).unwrap();
+    write("old");
+    let receipt = shared_mise_sync(&ctx);
+    assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
+    write("new");
+    super::dotfiles::AFTER_WRITE.set(Some(|| {
+        assert_eq!(unsafe { nix::libc::raise(nix::libc::SIGINT) }, 0);
+    }));
+    let receipt = shared_mise_sync(&ctx);
+    assert!(super::dotfiles::AFTER_WRITE.take().is_none());
+    let read =
+        |leaf: &str| fs::read_to_string(fixture.path().join("home/tree").join(leaf)).unwrap();
+    assert_eq!((read("a"), read("b")), ("new".into(), "old".into()));
+    assert!(
+        receipt
+            .issues
+            .iter()
+            .any(|issue| issue.diagnostic.contains("Could not apply dotfile safely")),
+        "{:?}",
+        receipt.issues
+    );
+}
+
+#[test]
 fn native_copy_deployment_supplies_the_provisional_baseline() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Seek, Write};
+use std::io::{self, BufRead, Seek, Write};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -333,33 +333,30 @@ fn materialize(
     tree: &Tree,
     root: &Path,
 ) -> io::Result<BTreeMap<PathBuf, DocumentMut>> {
+    if tree.keys().any(|path| local(path)) {
+        return Err(invalid("configuration tracks a machine-local file"));
+    }
+    // Cap even an all-empty batch.
+    let files: Vec<_> = tree.iter().collect();
+    for raw in files.chunks(1024) {
+        materialize_raw(scratch, raw, root)?;
+    }
+    let configs = files
+        .into_iter()
+        .filter(|(path, _)| checkout_config(path))
+        .map(|(path, entry)| Ok((path, entry, raw_size(root, path)?)))
+        .collect::<io::Result<_>>()?;
     let mut documents = BTreeMap::new();
-    let mut files = tree.iter().peekable();
-    while let Some((path, entry)) = files.next() {
-        if local(path) {
-            return Err(invalid("configuration tracks a machine-local file"));
-        }
-        if !checkout_config(path) {
-            // Keep filtered checkouts in tree order and cap even an all-empty batch.
-            let mut raw = vec![(path, entry)];
-            while raw.len() < 1024
-                && let Some(file) = files.next_if(|(p, _)| !local(p) && !checkout_config(p))
-            {
-                raw.push(file);
-            }
-            materialize_raw(scratch, &raw, root)?;
-            continue;
-        }
-        let destination = scratch_destination(root, path)?;
-        let image = Image::checkout(&scratch.git, revision, path, Some(entry))?;
-        write_preview(&destination, &image)?;
+    filtered(scratch, revision, configs, |path, image| {
+        replace_raw(root, path, image)?;
         if is_mise_config(path) {
             let Image::Regular { bytes, .. } = image else {
                 return Err(invalid("configuration file is not a regular file"));
             };
-            documents.insert(path.clone(), parse_at(path, &bytes)?);
+            documents.insert(path.to_owned(), parse_at(path, bytes)?);
         }
-    }
+        Ok(())
+    })?;
     Ok(documents)
 }
 
@@ -507,6 +504,7 @@ fn materialize_sources(
         .collect();
     // Apply checkout filters to the selected source files and directory
     // leaves. Other incoming files are still prepared during checkout.
+    let mut files = Vec::new();
     for (path, entry) in tree {
         if checkout_config(path)
             || !matches!(entry.mode.as_str(), "100644" | "100755")
@@ -514,10 +512,140 @@ fn materialize_sources(
         {
             continue;
         }
-        let destination = scratch_destination(root, path)?;
-        let image = Image::checkout(&scratch.git, revision, path, Some(entry))?;
-        fs::remove_file(&destination)?;
-        write_scratch(&destination, &image)?;
+        files.push((path, entry, raw_size(root, path)?));
+    }
+    filtered(scratch, revision, files, |path, image| {
+        replace_raw(root, path, image)
+    })
+}
+
+fn input_file(scratch: &Scratch<'_>, bytes: &[u8]) -> io::Result<Stdio> {
+    let mut input = tempfile::tempfile_in(scratch.dir.path())?;
+    input.write_all(bytes)?;
+    input.rewind()?;
+    Ok(input.into())
+}
+
+fn raw_size(root: &Path, path: &Path) -> io::Result<u64> {
+    fs::symlink_metadata(scratch_destination(root, path)?).map(|raw| raw.len())
+}
+
+fn replace_raw(root: &Path, path: &Path, image: &Image) -> io::Result<()> {
+    let destination = scratch_destination(root, path)?;
+    fs::remove_file(&destination)?;
+    write_scratch(&destination, image)
+}
+
+/// Git 2.43 cuts batch output at 2 GiB. No built-in conversion grows a blob
+/// 256 times, even with `ident`, CRLF and a wide encoding together.
+const BATCH_BLOB_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// Read files, given with their raw sizes, as `Image::checkout` does. Those
+/// that only need Git's own conversions share a single process.
+fn filtered(
+    scratch: &Scratch<'_>,
+    revision: &str,
+    files: Vec<(&PathBuf, &Entry, u64)>,
+    mut accept: impl FnMut(&Path, &Image) -> io::Result<()>,
+) -> io::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut input = Vec::new();
+    for (path, _, _) in &files {
+        input.extend_from_slice(path.as_os_str().as_bytes());
+        input.push(0);
+    }
+    let attrs = format!("--attr-source={revision}");
+    // With `--all`, Git leaves out a missing filter. Asked for by name, it
+    // reads the same as a driver called "unspecified".
+    let attributes = checked(scratch.git.output_with_stdin(
+        [&attrs, "check-attr", "--all", "-z", "--stdin"],
+        input_file(scratch, &input)?,
+    )?)?;
+    let mut attributes = attributes.as_slice();
+    let mut driven = BTreeSet::new();
+    while !attributes.is_empty() {
+        let (path, rest) = split(attributes, 0)?;
+        let (name, rest) = split(rest, 0)?;
+        let (_, rest) = split(rest, 0)?;
+        attributes = rest;
+        if name == b"filter" {
+            driven.insert(path);
+        }
+    }
+    let mut batch = Vec::new();
+    for (path, entry, size) in files {
+        // One filter process serves a whole batch and can stop filtering the
+        // rest of it. Links are never converted, and batch input drops the
+        // blanks between an object ID and its path.
+        if !driven.contains(path.as_os_str().as_bytes())
+            && size <= BATCH_BLOB_LIMIT
+            && matches!(entry.mode.as_str(), "100644" | "100755")
+            && !matches!(path.as_os_str().as_bytes().first(), Some(b' ' | b'\t'))
+        {
+            batch.push((path, entry));
+        } else {
+            accept(
+                path,
+                &Image::checkout(&scratch.git, revision, path, Some(entry))?,
+            )?;
+        }
+    }
+    let Some((_, first)) = batch.first() else {
+        return Ok(());
+    };
+    let mut input = Vec::new();
+    for (path, entry) in &batch {
+        write!(input, "{} ", oid(entry.oid.as_bytes())?)?;
+        input.extend_from_slice(path.as_os_str().as_bytes());
+        input.push(0);
+    }
+    // Git reports the size before conversion, so it cannot delimit the contents.
+    // A header with this sync's random name can.
+    let nonce = scratch.nonce()?;
+    let header = |entry: &Entry| format!("{} blob {nonce}\n", entry.oid).into_bytes();
+    // Keep only one file in memory.
+    let mut output = tempfile::tempfile_in(scratch.dir.path())?;
+    checked(scratch.git.output_into(
+        [
+            &attrs,
+            "cat-file",
+            &format!("--batch=%(objectname) %(objecttype) {nonce}"),
+            "--filters",
+            "-z",
+        ],
+        input_file(scratch, &input)?,
+        &mut output,
+    )?)?;
+    output.rewind()?;
+    let mut output = io::BufReader::new(output);
+    let mut line = Vec::new();
+    output.read_until(b'\n', &mut line)?;
+    if line != header(first) {
+        return Err(invalid("unexpected Git blob header"));
+    }
+    for (index, (path, entry)) in batch.iter().enumerate() {
+        scratch.git.check_cancelled()?;
+        let next = batch.get(index + 1).map(|(_, entry)| header(entry));
+        let mut bytes = Vec::new();
+        loop {
+            let start = bytes.len();
+            let count = output.read_until(b'\n', &mut bytes)?;
+            match &next {
+                Some(next) if bytes[start..] == **next => {
+                    bytes.truncate(start);
+                    break;
+                }
+                None if count == 0 => break,
+                _ if count == 0 => return Err(invalid("truncated Git blob")),
+                _ => {}
+            }
+        }
+        if bytes.pop() != Some(b'\n') {
+            return Err(invalid("invalid Git blob terminator"));
+        }
+        accept(path, &Image::from_blob(entry, bytes)?)?;
     }
     Ok(())
 }
@@ -1040,6 +1168,184 @@ mod tests {
         assert_eq!(fs::read_link(dest.join("link"))?, Path::new("binary\nfile"));
         assert_eq!(fs::read(dest.join("conf.d/settings.toml"))?, b"# text\r\n");
         assert_eq!(fs::read(dest.join("ordinary.toml"))?, b"# text\n");
+        Ok(())
+    }
+
+    /// A tree built from the index, because APFS refuses some of these names.
+    fn filter_fixture(git: &Git<'_>, attributes: &str, files: &[(&[u8], &str, &[u8])]) -> String {
+        let blob = |bytes: &[u8]| {
+            let mut input = tempfile::tempfile().unwrap();
+            input.write_all(bytes).unwrap();
+            input.rewind().unwrap();
+            let output = git.output_with_stdin(["hash-object", "-w", "--stdin"], input.into());
+            oid(checked(output.unwrap()).unwrap().trim_ascii()).unwrap()
+        };
+        let mut rows = Vec::new();
+        let attributes: (&[u8], _, _) = (b".gitattributes", "100644", attributes.as_bytes());
+        for (path, mode, bytes) in std::iter::once(&attributes).chain(files) {
+            write!(rows, "{mode} {}\t", blob(bytes)).unwrap();
+            rows.extend_from_slice(path);
+            rows.push(0);
+        }
+        git.update_index(&rows).unwrap();
+        fixture_commit(git, "filtered files")
+    }
+
+    /// Compare the shared reader with one checkout per file.
+    fn assert_filtered(git: &Git<'_>, rev: &str) -> io::Result<BTreeMap<PathBuf, Image>> {
+        let scratch = Scratch::new(git, &git.root().join(".git"))?;
+        let tree = git.tree(rev)?;
+        let files = tree.iter().map(|(path, entry)| (path, entry, 1)).collect();
+        let mut read = BTreeMap::new();
+        filtered(&scratch, rev, files, |path, image| {
+            assert!(read.insert(path.to_owned(), image.clone()).is_none());
+            Ok(())
+        })?;
+        assert_eq!(read.len(), tree.len());
+        for (path, entry) in &tree {
+            let single = Image::checkout(git, rev, path, Some(entry))?;
+            assert!(read[path] == single, "{path:?}");
+        }
+        Ok(read)
+    }
+
+    #[test]
+    fn filtered_batch_survives_a_process_filter_that_aborts() -> io::Result<()> {
+        let (world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        let filter = world.path().join("filter.pl");
+        fs::write(
+            &filter,
+            r#"$| = 1; binmode STDIN; binmode STDOUT;
+sub get { read(STDIN, my $n, 4) or exit; $n = hex $n or return; read(STDIN, my $d, $n - 4); $d }
+sub list { my @l; while (defined(my $d = get())) { push @l, $d } @l }
+sub put { printf "%04x%s", 4 + length, $_ for @_; print "0000" }
+list(); put("git-filter-server\n", "version=2\n");
+list(); put("capability=smudge\n");
+while (1) {
+    my @head = list(); my $body = join "", list();
+    if (grep /^pathname=a/, @head) { put("status=abort\n"); next }
+    put("status=success\n"); put(uc $body); put();
+}
+"#,
+        )?;
+        let process = format!("perl '{}'", filter.display());
+        git.get(["config", "filter.fx.process", &process])?;
+        git.get(["config", "filter.unspecified.process", &process])?;
+        let rev = filter_fixture(
+            &git,
+            "*.fx filter=fx\n*.named filter=unspecified\n",
+            &[
+                (b"a.fx", "100644", b"aborted"),
+                (b"a.named", "100644", b"aborted"),
+                (b"b.fx", "100644", b"filtered"),
+                (b"b.named", "100644", b"filtered"),
+                (b"c", "100644", b"plain"),
+            ],
+        );
+        let read = assert_filtered(&git, &rev)?;
+        for (path, expected) in [
+            ("a.fx", "aborted"),
+            ("a.named", "aborted"),
+            ("b.fx", "FILTERED"),
+            ("b.named", "FILTERED"),
+            ("c", "plain"),
+        ] {
+            assert!(
+                matches!(&read[Path::new(path)], Image::Regular { bytes, .. } if bytes == expected.as_bytes()),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_batch_reads_what_single_checkouts_read() -> io::Result<()> {
+        let (_world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        for (key, value) in [
+            ("filter.grow.smudge", "cat; printf '\\ngrown\\n\\n'"),
+            ("filter.broken.smudge", "exit 3"),
+        ] {
+            git.get(["config", key, value])?;
+        }
+        let big = vec![b'\n'; 300_000];
+        let rev = filter_fixture(
+            &git,
+            "*.crlf text eol=crlf\n*.id ident\n*.wide text working-tree-encoding=UTF-16LE\n*.grow filter=grow\n*.broken filter=broken\n",
+            &[
+                (b"a.crlf", "100644", b"one\ntwo\n"),
+                (b"b.id", "100755", b"$Id$\n"),
+                (b"c.wide", "100644", b"wide\n"),
+                (b"d.grow", "100755", b"grown"),
+                (b"e.broken", "100644", b"kept\n"),
+                (b"empty", "100644", b""),
+                (b"empty.crlf", "100644", b""),
+                (b"same 1", "100644", b"\xff\0 no newline"),
+                (b"same 2", "100644", b"\xff\0 no newline"),
+                (b"big", "100644", &big),
+                (b" leading.crlf", "100644", b"space\n"),
+                (b"\tleading.crlf", "100644", b"tab\n"),
+                (b"dir/ in  side \t.crlf", "100644", b"inner\n"),
+                (b"trailing ", "100644", b"trailing"),
+                (b"new\nline.crlf", "100644", b"newline\n"),
+                (b"return\r", "100644", b"return"),
+                (b"\"quoted\".crlf", "100644", b"quoted\n"),
+                (b"-dash.crlf", "100644", b"dash\n"),
+                (b"link.crlf", "120000", b"a.crlf\n"),
+                (b"non\xffutf8.crlf", "100644", b"bytes\n"),
+            ],
+        );
+        let read = assert_filtered(&git, &rev)?;
+        let crlf = Path::new("new\nline.crlf");
+        assert!(
+            matches!(&read[crlf], Image::Regular { bytes, .. } if bytes == b"newline\r\n"),
+            "filters did not run"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_batch_fails_with_its_filter_object_or_process() -> io::Result<()> {
+        let (_world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        git.get(["config", "filter.fx.required", "true"])?;
+        let rev = filter_fixture(
+            &git,
+            "b filter=fx\n",
+            &[
+                (b"a", "100644", b"a"),
+                (b"b", "100644", b"b"),
+                (b"c", "100644", b"c"),
+            ],
+        );
+        let scratch = Scratch::new(&git, &git.root().join(".git"))?;
+        let read = |tree: &Tree| {
+            let files = tree.iter().map(|(path, entry)| (path, entry, 1)).collect();
+            let mut read = 0;
+            filtered(&scratch, &rev, files, |_, _| {
+                read += 1;
+                Ok(())
+            })
+            .map(|()| read)
+        };
+        let tree = git.tree(&rev)?;
+        for (smudge, works) in [("cat", true), ("exit 3", false), ("kill -9 $PPID", false)] {
+            git.get(["config", "filter.fx.smudge", smudge])?;
+            assert_eq!(read(&tree).is_ok_and(|count| count == 5), works, "{smudge}");
+        }
+        git.get(["config", "filter.fx.smudge", "cat"])?;
+        // Raw materialization already refused non-blobs for the filtered `b`.
+        for (id, paths) in [
+            ("a".repeat(40), ["a", "b", "c"].as_slice()),
+            (rev.clone(), &["a", "c"]),
+        ] {
+            for &path in paths {
+                let mut tree = tree.clone();
+                tree.get_mut(Path::new(path)).unwrap().oid = id.clone();
+                assert!(read(&tree).is_err(), "{path} {id}");
+            }
+        }
         Ok(())
     }
 

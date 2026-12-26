@@ -4,12 +4,11 @@ mod support;
 
 use isolation::{IsolatedWorld, executable_on_path, fixture_file};
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::{env, str};
-use support::FixtureCommand;
+use support::{FixtureCommand, legacy_selected};
 
 const SOURCE: &str = "templates/herdr.tera";
 const ROW: &str = "dotfiles.herdr\ttemplates/herdr.tera\n";
@@ -26,20 +25,6 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 "#;
-
-fn oracle() -> bool {
-    let Some(path) = env::var_os("DOTS_BIN") else {
-        return false;
-    };
-    let path = Path::new(&path);
-    assert!(path.is_absolute(), "DOTS_BIN must be absolute");
-    let mut prefix = [0; 2];
-    fs::File::open(path)
-        .unwrap()
-        .read_exact(&mut prefix)
-        .unwrap();
-    prefix == *b"#!"
-}
 
 struct Retirement {
     world: IsolatedWorld,
@@ -62,7 +47,7 @@ impl Retirement {
         for dir in [&bin, &root, &base.join("tmp"), &base.join("mise-system")] {
             fs::create_dir_all(dir).unwrap();
         }
-        let oracle = oracle();
+        let oracle = legacy_selected();
         let programs: &[&str] = if oracle {
             &["git", "mise", "node", "jq", "python3"]
         } else {
@@ -254,7 +239,7 @@ fn success(cmd: &mut FixtureCommand<'_>) -> Output {
 }
 
 fn declaration(header: &str, source_assignment: &str) -> String {
-    let target = if oracle() {
+    let target = if legacy_selected() {
         r#"target = "~/.retired-fixture""#
     } else {
         // Native mise resolves the target of a named declaration from its variants.
@@ -268,7 +253,7 @@ fn table() -> String {
 }
 
 fn inactive(table: String) -> String {
-    if oracle() {
+    if legacy_selected() {
         table
     } else {
         // Keep checkout validation independent of the missing source.
@@ -385,7 +370,7 @@ fn unchanged_source_present_in_the_merge_keeps_declaration() {
 fn unchanged_similar_and_commented_headers_stay() {
     let similarly_named = inactive(table().replace("[dotfiles.herdr]", "[dotfiles.herdr-extra]"));
     assert_kept(&format!("{BEFORE}\n{similarly_named}"), ROW, false);
-    let commented = if oracle() {
+    let commented = if legacy_selected() {
         table().replace("[dotfiles.herdr]", "# [dotfiles.herdr]")
     } else {
         table().lines().map(|line| format!("# {line}\n")).collect()
@@ -394,7 +379,7 @@ fn unchanged_similar_and_commented_headers_stay() {
     let mut neighbour = table()
         .replace("[dotfiles.herdr]", "[dotfiles.herdr-extra]")
         .replace(SOURCE, "dotfiles/other");
-    if !oracle() {
+    if !legacy_selected() {
         neighbour = neighbour.replace("~/.retired-fixture", "~/.retired-neighbour");
     }
     assert_retired(
@@ -406,7 +391,7 @@ fn unchanged_similar_and_commented_headers_stay() {
 
 #[test]
 fn unchanged_nested_definition_keeps_local_declaration() {
-    let nested = if oracle() {
+    let nested = if legacy_selected() {
         format!("{}\n[dotfiles.herdr.extra]\nx = 1\n", table())
     } else {
         table().replace(

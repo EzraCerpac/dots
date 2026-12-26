@@ -66,6 +66,7 @@ While Rust does not have the feature yet, mark the case `#[ignore = "P-NN"]` wit
 and take the mark off once that implementation lands.
 `DOTS_BIN`, set to an absolute path, chooses a different executable;
 when it is unset, Cargo provides `dots`.
+Set `DOTS_TEST_ORACLE=v0.4.0` as well when `DOTS_BIN` is the v0.4.0 executable, so that the fixtures match it.
 
 A case from the retired legacy suites that was dropped in translation is listed in `inventory/<suite>-dropped.tsv`,
 by its `Class.test_method` identifier and a concrete reason, under the header `legacy_case<TAB>reason`.

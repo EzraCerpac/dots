@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use nix::libc;
 use serde_json::Value;
-use support::{FixtureCommand, World};
+use support::{FixtureCommand, World, legacy_selected};
 
 const FAILURE_TAIL: &str = "fixture-alpha-last-diagnostic";
 const BETA_OUTPUT: &str = "fixture-beta-output";
@@ -78,7 +78,7 @@ fn dots(world: &World) -> FixtureCommand<'_> {
         .env("TMPDIR", world.home().join("tmp"))
         .env("TERM", "xterm")
         .env_remove("CI");
-    if oracle_selected() {
+    if legacy_selected() {
         let renderer = Path::new(command.get_program()).with_file_name("dots-up");
         assert!(
             renderer.is_file(),
@@ -90,12 +90,8 @@ fn dots(world: &World) -> FixtureCommand<'_> {
     command
 }
 
-fn oracle_selected() -> bool {
-    std::env::var_os("DOTS_TEST_ORACLE").is_some_and(|value| value == "v0.4.0")
-}
-
 fn assert_legacy_renderer(world: &World, active: bool) {
-    if oracle_selected() {
+    if legacy_selected() {
         assert!(
             files(&state(world)).iter().any(|path| {
                 path.file_name().is_some_and(|name| name == "events.jsonl")

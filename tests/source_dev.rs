@@ -3,14 +3,13 @@ mod isolation;
 mod support;
 
 use std::fs;
-use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use isolation::{FixtureFile, IsolatedWorld, executable_on_path, fixture_editor, fixture_file};
 use nix::libc;
-use support::FixtureCommand;
+use support::{FixtureCommand, legacy_selected};
 
 const FIXTURE_GITHUB: &str = "https://github.com/dots-fixture/source";
 const TEXT: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
@@ -244,13 +243,7 @@ impl Repo {
         let mise_real = executable_on_path(&world.git(), "mise")
             .map(|native| world.native_mise_adapter(&native));
         let gitleaks_real = executable_on_path(&world.git(), "gitleaks");
-        let dots = world.dots();
-        let mut prefix = [0; 2];
-        fs::File::open(dots.get_program())
-            .unwrap()
-            .read_exact(&mut prefix)
-            .unwrap();
-        let oracle = prefix == *b"#!";
+        let oracle = legacy_selected();
         let oracle_tools = oracle.then_some(["node", "python3"]).into_iter().flatten();
         for tool in ["git", "jq", "age", "age-keygen"]
             .into_iter()

@@ -45,7 +45,7 @@ These are test needs only: what the `dots` executable needs at run time is liste
 Run everything with `cargo test --locked -- --test-threads 1`, or one suite with `cargo test --locked --test SUITE`, through `mise exec` as above.
 `dots test` is something else: it runs a configuration's own `tests/run`, not these suites.
 The library's `supervisor::` tests have terminal and signal fixtures that must not overlap, so the full local run is serial.
-CI runs only those one at a time, then the other library tests, the binaries, the integration suites and the doctests.
+CI runs the library tests one at a time on Linux, and only the `supervisor::` ones on macOS, then the binaries, integration suites and doctests in parallel.
 
 ```sh
 mise exec -- cargo test --locked -- --test-threads 1

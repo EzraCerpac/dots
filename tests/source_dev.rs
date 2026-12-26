@@ -3,14 +3,13 @@ mod isolation;
 mod support;
 
 use std::fs;
-use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use isolation::{FixtureFile, IsolatedWorld, executable_on_path, fixture_editor, fixture_file};
 use nix::libc;
-use support::FixtureCommand;
+use support::{FixtureCommand, legacy_selected};
 
 const FIXTURE_GITHUB: &str = "https://github.com/dots-fixture/source";
 const TEXT: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
@@ -244,13 +243,7 @@ impl Repo {
         let mise_real = executable_on_path(&world.git(), "mise")
             .map(|native| world.native_mise_adapter(&native));
         let gitleaks_real = executable_on_path(&world.git(), "gitleaks");
-        let dots = world.dots();
-        let mut prefix = [0; 2];
-        fs::File::open(dots.get_program())
-            .unwrap()
-            .read_exact(&mut prefix)
-            .unwrap();
-        let oracle = prefix == *b"#!";
+        let oracle = legacy_selected();
         let oracle_tools = oracle.then_some(["node", "python3"]).into_iter().flatten();
         for tool in ["git", "jq", "age", "age-keygen"]
             .into_iter()
@@ -908,6 +901,12 @@ sync_case!(active unchanged_public_edit_push_excludes_private_files, || {
     has(&f.sync(&f.a), "pushed");
     assert_eq!(f.remote(), f.tip(&f.a));
     assert_eq!(f.blob("dev", "new"), "ordinary public edit");
+    if !f.oracle {
+        let literal = format!("file://{}", f.origin.display());
+        assert_eq!(f.git(&f.a, &["config", "remote.origin.url"]), literal);
+        let setting = format!("dots_source_repo = {literal:?}\n");
+        has(&read(&f.a.join("config.toml")), &setting);
+    }
     for private in [
         "config.local.toml",
         ".setup-state",
@@ -4698,27 +4697,6 @@ sync_case!(
             ""
         );
         assert_eq!(read(&f.a.join("public")), "keep this local\n");
-    }
-);
-
-sync_case!(
-    active new_matching_explicit_file_url_syncs_through_local_origin,
-    || {
-        let f = Repo::new();
-        let remote = format!("file://{}", f.origin.display());
-        f.write(
-            &f.a,
-            "config.toml",
-            format!("[vars]\ndots_profiles = \"laptop selected\"\ndots_source_repo = {remote:?}\n"),
-        );
-        f.git(&f.a, &["remote", "set-url", "origin", &remote]);
-        f.write(&f.a, "public", "share through a literal local origin\n");
-        f.sync(&f.a);
-        assert_eq!(f.remote(), f.tip(&f.a));
-        assert_eq!(
-            f.blob("dev", "public"),
-            "share through a literal local origin"
-        );
     }
 );
 

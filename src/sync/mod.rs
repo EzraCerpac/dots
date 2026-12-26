@@ -10,6 +10,8 @@ pub(crate) mod source;
 pub(crate) mod status;
 mod validation;
 
+pub(crate) use remote::Rewrites;
+
 #[cfg(test)]
 mod tests;
 

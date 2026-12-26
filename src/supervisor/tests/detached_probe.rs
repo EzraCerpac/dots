@@ -35,45 +35,6 @@ fn detached_result_deadline_preserves_admission() {
 }
 
 #[test]
-fn detached_probe_rejects_custom_sigchld_before_spawn() {
-    const FLAG: &str = "DOTS_SUPERVISOR_CUSTOM_SIGCHLD";
-    if let Some(path) = std::env::var_os(FLAG) {
-        extern "C" fn caught(_: libc::c_int) {}
-
-        let path = Path::new(&path);
-        let marker = path.join("spawned");
-        let ctx = fixture_context(path, false);
-        let supervisor = Supervisor::new(&ctx, Mode::Direct);
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = caught as *const () as libc::sighandler_t;
-        assert_eq!(unsafe { libc::sigemptyset(&mut action.sa_mask) }, 0);
-        assert_eq!(
-            unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) },
-            0
-        );
-        let error = supervisor
-            .probe_detached(shell(": > \"$1\"", &[&marker]), Duration::from_secs(2))
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("requires waitable child"),
-            "{error}"
-        );
-        assert!(!marker.exists());
-        assert!(supervisor.state().children.is_empty());
-        return;
-    }
-
-    let fixture = tempfile::tempdir().unwrap();
-    let output = fixture_process(
-        fixture.path(),
-        FLAG,
-        "supervisor::tests::detached_probe::detached_probe_rejects_custom_sigchld_before_spawn",
-        b"",
-    );
-    assert!(output.status.success(), "{output:?}");
-}
-
-#[test]
 fn detached_probe_never_signals_a_group_without_its_waitable_leader() {
     let fixture = tempfile::tempdir().unwrap();
     let ctx = fixture_context(fixture.path(), false);

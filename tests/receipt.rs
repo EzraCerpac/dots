@@ -7,12 +7,11 @@ mod support;
 
 use isolation::{IsolatedWorld, executable_on_path};
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Instant;
-use support::FixtureCommand;
+use support::{FixtureCommand, legacy_selected};
 
 const ORIGIN: &str = "https://github.com/dots-tests/receipt.git";
 const MISE: &str = r#"#!/bin/sh
@@ -126,20 +125,6 @@ if [ "$finding" -eq 1 ]; then emit '[{}]'; exit 1; fi
 emit '[]'
 "#;
 
-fn oracle() -> bool {
-    let Some(path) = std::env::var_os("DOTS_BIN") else {
-        return false;
-    };
-    let path = Path::new(&path);
-    assert!(path.is_absolute(), "DOTS_BIN must be absolute");
-    let mut header = [0; 2];
-    fs::File::open(path)
-        .unwrap()
-        .read_exact(&mut header)
-        .unwrap();
-    header == *b"#!"
-}
-
 fn executable(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -189,7 +174,7 @@ impl ReceiptWorld {
         let tools = fixture.join("bin");
         fs::create_dir_all(&tools).unwrap();
         fs::create_dir(fixture.join("tmp")).unwrap();
-        let oracle = oracle();
+        let oracle = legacy_selected();
         let tools_to_stage = [
             "bash", "cat", "dirname", "git", "grep", "jq", "sed", "sleep", "tar",
         ];
@@ -415,7 +400,7 @@ fn unchanged_replay_lists_renamed_deleted_added_and_binary_paths() {
     // the metadata contract permits a path entry without exact Git quoting.
     let output = f.sync();
     let replay = f.last();
-    let oracle = oracle();
+    let oracle = legacy_selected();
     for metadata in [&output, &replay] {
         present(
             metadata,
@@ -469,7 +454,7 @@ fn unchanged_sync_limits_each_group_to_five_paths() {
     );
     present(&replay, &["local-5", "received-5"]);
     excluded(&replay, &["local fixture body", "incoming fixture body"]);
-    if !oracle() {
+    if !legacy_selected() {
         let hint = "dots --plain sync --last";
         assert_eq!(output.matches(hint).count(), 1, "{output}");
         excluded(&replay, &[hint, "… and "]);
@@ -522,7 +507,7 @@ fn unchanged_latest_receipt_is_checkout_local() {
     );
     let stopped = succeeded(f.dots(&linked, &["sync"]).output().unwrap());
     let linked_last = succeeded(f.dots(&linked, &["sync", "--last"]).output().unwrap());
-    if oracle() {
+    if legacy_selected() {
         present(&stopped.to_ascii_lowercase(), &["other", "dev"]);
         present(&linked_last.to_ascii_lowercase(), &["other"]);
     } else {

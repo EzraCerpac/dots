@@ -12,6 +12,12 @@ mod command;
 pub use command::FixtureCommand;
 use command::PRIVATE_DIRS;
 
+/// `DOTS_BIN` names the v0.4.0 executable, whose fixtures need other tools
+/// and settings. The caller says so, since a script can also wrap this build.
+pub fn legacy_selected() -> bool {
+    env::var_os("DOTS_TEST_ORACLE").is_some_and(|value| value == "v0.4.0")
+}
+
 pub struct World {
     _temp: tempfile::TempDir,
     base: PathBuf,
@@ -117,15 +123,8 @@ impl World {
     /// Connect a checkout to the local bare repository using a source setting
     /// supported by the selected executable. v0.4.0 accepts only GitHub slugs.
     pub fn set_source_origin(&self, bare: &Path, github_slug: &str) -> String {
-        use std::io::Read;
-
         let url = format!("file://{}", bare.display());
-        let mut prefix = [0; 2];
-        fs::File::open(&self.dots_bin)
-            .unwrap()
-            .read_exact(&mut prefix)
-            .unwrap();
-        let (setting, origin) = if prefix == *b"#!" {
+        let (setting, origin) = if legacy_selected() {
             let origin = format!("https://github.com/{github_slug}");
             let rewrite = format!("url.{url}.insteadOf");
             let output = self

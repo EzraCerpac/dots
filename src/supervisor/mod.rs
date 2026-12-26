@@ -25,6 +25,7 @@ use signals::Signals;
 use terminal::{TerminalJob, foreground_terminal};
 
 pub(crate) use logs::remove_run_logs;
+pub(crate) use pipe::nonblocking;
 pub use pipe::output_writer;
 pub use terminal::terminal_observer;
 
@@ -1202,7 +1203,7 @@ enum Observed {
     Exited,
 }
 
-fn require_waitable_children() -> io::Result<()> {
+pub(crate) fn require_waitable_children() -> io::Result<()> {
     let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
     if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) } == -1 {
         return Err(io::Error::last_os_error());

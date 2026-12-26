@@ -166,7 +166,6 @@ The rejected-origin cases record transport attempts through a fixture Git wrappe
 - `new_credential_bearing_origin_is_refused_before_transport`
 - `new_remote_helper_origin_is_refused_before_transport`
 - `new_effective_push_rewrite_is_refused_before_transport`
-- `new_matching_explicit_file_url_syncs_through_local_origin`
 - `new_configured_remote_without_origin_reports_missing_and_keeps_edits`
 - `new_sync_missing_configuration_still_exits_zero_with_receipt`
 - `new_sync_missing_mise_still_exits_zero_with_receipt`

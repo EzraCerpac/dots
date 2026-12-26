@@ -18,7 +18,7 @@ const PACKET: usize = 512;
 const PAYLOAD: usize = PACKET - 2;
 const CANCEL_DISPLAY_GRACE: Duration = Duration::from_millis(100);
 
-pub(super) fn nonblocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());
@@ -67,7 +67,8 @@ fn write_output(fd: RawFd, tty: bool, bytes: &[u8]) -> io::Result<usize> {
     }
 }
 
-fn write_result(result: io::Result<usize>) -> io::Result<Option<usize>> {
+/// None means the call should be retried once the descriptor is ready.
+fn io_result(result: io::Result<usize>) -> io::Result<Option<usize>> {
     match result {
         Err(error)
             if matches!(
@@ -180,26 +181,18 @@ impl Writer {
 
     fn receive(&mut self) -> io::Result<Option<usize>> {
         let mut response = [0; 4];
-        match self.replies.read(&mut response) {
-            Ok(4) => {
+        match io_result(self.replies.read(&mut response))? {
+            Some(4) => {
                 self.pending = false;
                 let value = i32::from_ne_bytes(response);
-                write_result(if value < 0 {
+                io_result(if value < 0 {
                     Err(io::Error::from_raw_os_error(-value))
                 } else {
                     Ok(value as usize)
                 })
             }
-            Ok(_) => Err(io::Error::other("display writer closed its reply pipe")),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+            Some(_) => Err(io::Error::other("display writer closed its reply pipe")),
+            None => Ok(None),
         }
     }
 }
@@ -302,7 +295,7 @@ impl Display {
             }
         });
         if !self.pipe {
-            return write_result(write_output(
+            return io_result(write_output(
                 self.fd,
                 self.tty,
                 &bytes[..bytes.len().min(PACKET)],
@@ -332,46 +325,10 @@ fn console_cancels_when_another_writer_fills_the_pipe_after_poll() {
 
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path();
-    let env = crate::Env {
-        vars: [
-            "DOTS_ROOT",
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
-            "CODEX_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "MISE_CONFIG_DIR",
-            "MISE_SYSTEM_CONFIG_DIR",
-            "MISE_DATA_DIR",
-            "MISE_SYSTEM_DATA_DIR",
-            "MISE_STATE_DIR",
-            "MISE_CACHE_DIR",
-            "MISE_TMP_DIR",
-            "MISE_GLOBAL_CONFIG_FILE",
-            "MISE_INSTALLS_DIR",
-            "MISE_INSTALL_STORE_DIR",
-            "MISE_DOWNLOADS_DIR",
-            "MISE_PLUGINS_DIR",
-            "MISE_SHIMS_DIR",
-            "MISE_SYSTEM_INSTALLS_DIR",
-            "MISE_SYSTEM_SHIMS_DIR",
-            "MISE_SYSTEM_PLUGINS_DIRS",
-            "TMPDIR",
-            "TMP",
-            "TEMP",
-        ]
-        .into_iter()
-        .map(|key| (key.into(), path.as_os_str().into()))
-        .collect(),
-        cwd: path.to_path_buf(),
-    };
-    let ctx = crate::Ctx {
-        root: crate::config::Root::resolve(&env).unwrap(),
-        env,
-        flags: crate::Flags::default(),
-    };
+    let mut ctx = super::tests::fixture_context(path, false);
+    ctx.env
+        .vars
+        .insert("MISE_GLOBAL_CONFIG_FILE".into(), path.as_os_str().into());
     let supervisor = Supervisor::new(&ctx, super::Mode::Direct);
     let (timely, after_release) = std::thread::scope(|scope| {
         let (reader, mut writer) = io::pipe().unwrap();
@@ -500,22 +457,11 @@ impl Stream {
         let Some(input) = &mut self.input else {
             return Ok(None);
         };
-        match input.read(bytes) {
-            Ok(0) => {
-                self.input = None;
-                Ok(Some(0))
-            }
-            Ok(count) => Ok(Some(count)),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+        let count = io_result(input.read(bytes))?;
+        if count == Some(0) {
+            self.input = None;
         }
+        Ok(count)
     }
 
     fn flush(&mut self, ctx: &crate::Ctx) -> io::Result<bool> {

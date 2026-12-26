@@ -349,38 +349,12 @@ mod tests {
     #[test]
     fn cancellation_at_stage_admission_preserves_only_admitted_stages() {
         use crate::run::Sink;
+        use crate::supervisor::tests::PRIVATE_DIRS;
         use crate::{Ctx, Env, Flags};
 
         const CASE: &str = "DOTS_TEST_HOOK_ADMISSION";
         let Some(case) = std::env::var_os(CASE) else {
             let fixture = tempfile::tempdir_in("/tmp").unwrap();
-            let names = [
-                "HOME",
-                "XDG_CONFIG_HOME",
-                "XDG_CACHE_HOME",
-                "XDG_DATA_HOME",
-                "XDG_STATE_HOME",
-                "CODEX_HOME",
-                "CLAUDE_CONFIG_DIR",
-                "TMPDIR",
-                "DOTS_ROOT",
-                "MISE_CONFIG_DIR",
-                "MISE_DATA_DIR",
-                "MISE_CACHE_DIR",
-                "MISE_STATE_DIR",
-                "MISE_TMP_DIR",
-                "MISE_INSTALLS_DIR",
-                "MISE_INSTALL_STORE_DIR",
-                "MISE_DOWNLOADS_DIR",
-                "MISE_PLUGINS_DIR",
-                "MISE_SHIMS_DIR",
-                "MISE_SYSTEM_CONFIG_DIR",
-                "MISE_SYSTEM_DATA_DIR",
-                "MISE_SYSTEM_PLUGINS_DIRS",
-                "MISE_SYSTEM_INSTALLS_DIR",
-                "MISE_SYSTEM_SHIMS_DIR",
-                "MISE_SHARED_INSTALL_DIRS",
-            ];
             for case in [
                 "update hook",
                 "bootstrap hook",
@@ -391,7 +365,12 @@ mod tests {
                 // Isolate the process-wide signal handler from other tests.
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .env_clear()
-                    .envs(names.map(|name| (name, fixture.path())))
+                    .envs(
+                        PRIVATE_DIRS
+                            .iter()
+                            .chain(&["DOTS_ROOT", "MISE_SHARED_INSTALL_DIRS"])
+                            .map(|name| (name, fixture.path())),
+                    )
                     .env(CASE, case)
                     .current_dir(fixture.path())
                     .args([

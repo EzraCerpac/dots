@@ -10,6 +10,10 @@ use super::git::{Git, checked, invalid, oid, records, split};
 const DEV: &str = "refs/heads/dev";
 const MAIN: &str = "refs/heads/main";
 const NETWORK_BUDGET: Duration = Duration::from_secs(60);
+// An atomic fetch keeps nothing when stopped, so a slow one may take longer
+// while it reports progress. The ceiling keeps an unattended sync finite:
+// it still lets 100 MB through at 30 KB/s.
+const FETCH_CEILING: Duration = Duration::from_secs(60 * 60);
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Origin {
@@ -263,12 +267,26 @@ impl RemoteHeads {
 }
 
 pub(super) fn fetch(git: &Git<'_>, run: &Run<'_>, origin: &Origin) -> io::Result<RemoteHeads> {
+    fetch_within(git, run, origin, NETWORK_BUDGET)
+}
+
+fn fetch_within(
+    git: &Git<'_>,
+    run: &Run<'_>,
+    origin: &Origin,
+    idle: Duration,
+) -> io::Result<RemoteHeads> {
     const PREFIX: &str = "refs/remotes/origin/";
     const REFSPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
     let cmd = PinnedRemote::new(&origin.fetch)?.command(
         git,
         &[
+            // Git unpacks a small fetch without reporting received bytes.
+            // Keeping the pack makes --progress cover every size.
+            "-c",
+            "fetch.unpackLimit=1",
             "fetch",
+            "--progress",
             "--no-tags",
             "--no-write-fetch-head",
             "--no-auto-maintenance",
@@ -280,7 +298,7 @@ pub(super) fn fetch(git: &Git<'_>, run: &Run<'_>, origin: &Origin) -> io::Result
         ],
         &[REFSPEC],
     )?;
-    checked(run.probe_detached(cmd, NETWORK_BUDGET)?)?;
+    checked(run.probe_detached_while_active(cmd, FETCH_CEILING, idle)?)?;
     let mut heads = BTreeMap::new();
     let output = git.get([
         "for-each-ref",
@@ -588,6 +606,61 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_slow_fetch_outlasts_the_idle_limit_while_bytes_arrive() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (world, mut ctx) = git_fixture();
+        let root = world.path().canonicalize().unwrap();
+        // One large file is the case that Git would unpack in silence. The hook
+        // trickles its uncompressed pack for longer than the idle limit.
+        let hook = root.join("trickle");
+        fs::write(
+            &hook,
+            "#!/bin/sh\n\"$@\" >\"$0.pack\" || exit\ni=0\nwhile [ $i -lt 14 ]; do\n\
+             dd if=\"$0.pack\" bs=65536 skip=$i count=1 2>/dev/null\nsleep .5\ni=$((i + 1))\ndone\n\
+             dd if=\"$0.pack\" bs=65536 skip=$i 2>/dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.join("trickle.gitconfig");
+        fs::write(
+            &config,
+            format!(
+                "[core]\n\tcompression = 0\n[uploadpack]\n\tpackObjectsHook = \"{}\"\n",
+                hook.display()
+            ),
+        )
+        .unwrap();
+        ctx.env
+            .vars
+            .insert("GIT_CONFIG_GLOBAL".into(), config.into_os_string());
+
+        let git = Git::new(&ctx, ctx.root.path());
+        fs::write(ctx.root.path().join("large"), vec![0; 1_000_000]).unwrap();
+        git.get(["add", "large"]).unwrap();
+        let sent = fixture_commit(&git, "large");
+        let path = root.join("remote");
+        let url = format!("file://{}", path.display());
+        git.get(["init", "--quiet", "--bare", path.to_str().unwrap()])
+            .unwrap();
+        git.get(["push", &url, "HEAD:refs/heads/main"]).unwrap();
+
+        let receiver = root.join("receiver");
+        git.get(["init", "--quiet", receiver.to_str().unwrap()])
+            .unwrap();
+        let git = Git::new(&ctx, &receiver);
+        git.get(["remote", "add", "origin", &url]).unwrap();
+        let origin = Origin::load(&git, None).unwrap().unwrap();
+        let run = Run::begin(&ctx, Sink::Unreported);
+        let idle = Duration::from_secs(5);
+        let start = std::time::Instant::now();
+        let heads = fetch_within(&git, &run, &origin, idle).unwrap();
+        assert!(start.elapsed() > idle);
+        assert_eq!(heads.main(), Some(sent.as_str()));
     }
 
     #[test]

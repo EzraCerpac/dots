@@ -1213,23 +1213,32 @@ mod tests {
     fn filtered_batch_survives_a_process_filter_that_aborts() -> io::Result<()> {
         let (world, ctx) = git_fixture();
         let git = Git::new(&ctx, ctx.root.path());
-        let filter = world.path().join("filter.pl");
+        let filter = world.path().join("filter.sh");
         fs::write(
             &filter,
-            r#"$| = 1; binmode STDIN; binmode STDOUT;
-sub get { read(STDIN, my $n, 4) or exit; $n = hex $n or return; read(STDIN, my $d, $n - 4); $d }
-sub list { my @l; while (defined(my $d = get())) { push @l, $d } @l }
-sub put { printf "%04x%s", 4 + length, $_ for @_; print "0000" }
-list(); put("git-filter-server\n", "version=2\n");
-list(); put("capability=smudge\n");
-while (1) {
-    my @head = list(); my $body = join "", list();
-    if (grep /^pathname=a/, @head) { put("status=abort\n"); next }
-    put("status=success\n"); put(uc $body); put();
+            r#"get() {
+    size=$(dd bs=1 count=4 2>/dev/null)
+    [ -n "$size" ] || exit 0
+    size=$((0x$size))
+    [ "$size" -gt 4 ] || return 1
+    data=$(dd bs=1 count=$((size - 4)) 2>/dev/null)
 }
+list() { all=; while get; do all="$all$data
+"; done; }
+line() { printf '%04x%s\n' $((${#1} + 5)) "$1"; }
+flush() { printf 0000; }
+list; line git-filter-server; line version=2; flush
+list; line capability=smudge; flush
+while :; do
+    list; head=$all
+    list; body=${all%?}
+    case $head in *pathname=a*) line status=abort; flush; continue ;; esac
+    line status=success; flush
+    printf '%04x%s' $((${#body} + 4)) "$(printf %s "$body" | tr a-z A-Z)"; flush; flush
+done
 "#,
         )?;
-        let process = format!("perl '{}'", filter.display());
+        let process = format!("sh '{}'", filter.display());
         git.get(["config", "filter.fx.process", &process])?;
         git.get(["config", "filter.unspecified.process", &process])?;
         let rev = filter_fixture(

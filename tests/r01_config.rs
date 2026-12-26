@@ -21,20 +21,6 @@ fn dots_bin() -> PathBuf {
     path
 }
 
-/// Call this before writing an executable script to `path`.
-///
-/// macOS can scan a new executable file on its first launch, one file at a time
-/// across the machine, which outlasts the probe deadlines in `dots`. The scan
-/// belongs to the file, not its contents, so launch an empty script there first.
-fn clear_launch_scan(path: &Path) {
-    if cfg!(target_os = "macos") && !path.exists() {
-        fs::write(path, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(path).status().unwrap();
-        assert!(status.success(), "{status}");
-    }
-}
-
 struct Fixture {
     world: World,
     base: PathBuf,
@@ -111,7 +97,6 @@ impl Fixture {
     fn script(&self, name: &str, contents: &str) -> PathBuf {
         let path = self.base.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        clear_launch_scan(&path);
         // Keep the executable's write descriptor out of the parallel
         // libtest process, where an unrelated fork could inherit it.
         let status = self
@@ -650,6 +635,10 @@ fn new_mise_probe_policy_completion_only_runs_passive_discovery() {
     let f = Fixture::new();
     f.write("config.toml", &format!("{BASE}\n[tools]\nfixture = '1'\n"));
     let trace = f.base.join("probe-trace");
+    // macOS can scan a new executable file on its first launch, which outlasts
+    // the completion deadline. The scan belongs to the file, not its contents.
+    let path = f.script("mise", "");
+    assert!(f.command(path).status().unwrap().success());
     let mise = f.script(
         "mise",
         r#"
@@ -722,11 +711,13 @@ esac
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // The shell creates the file before it writes the line.
+    let started = || fs::read_to_string(&trace).is_ok_and(|text| text.ends_with('\n'));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !trace.exists() && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+    while !started() && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
         std::thread::sleep(Duration::from_millis(15));
     }
-    if !trace.exists() {
+    if !started() {
         let _ = child.kill();
         panic!(
             "mise version probe did not start: {:?}",

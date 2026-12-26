@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use crate::process::Cwd;
 use crate::{Args, Ctx, Fail};
@@ -207,9 +207,8 @@ impl<'a> Brew<'a> {
         }
     }
 
-    fn list_version(&self, kind: Kind, token: &str) -> Result<Option<(String, String)>, Fail> {
-        let output = self
-            .command()?
+    fn list_versions(&self, kind: Kind, token: &str) -> Result<Output, Fail> {
+        self.command()?
             .args(["list", "--versions", kind.flag(), token])
             .output()
             .map_err(|error| {
@@ -217,13 +216,37 @@ impl<'a> Brew<'a> {
                     1,
                     format!("could not read Homebrew version for {token}: {error}"),
                 )
-            })?;
+            })
+    }
+
+    fn list_version(&self, kind: Kind, token: &str) -> Result<Option<(String, String)>, Fail> {
+        let output = self.list_versions(kind, token)?;
         Ok(output
             .status
             .success()
             .then(|| listed_package(&output.stdout))
             .flatten()
             .map(|(name, version)| (name.to_owned(), version.to_owned())))
+    }
+
+    fn inspect_untapped_formula(&self, token: &str) -> Result<Installation, Fail> {
+        // Unlike `brew list`, `brew list --versions` answers for an installed formula
+        // without starting Ruby, which takes about a second.
+        let listed = self.list_versions(Kind::Formula, token)?;
+        if listed.status.success()
+            && let Some((_, version)) = listed_package(&listed.stdout)
+        {
+            return Ok(Installation::Present(Some(version.to_owned())));
+        }
+        // Status 1 without output means there is no rack, so `brew list` would fail too.
+        if listed.status.code() == Some(1) && listed.stdout.is_empty() {
+            return Ok(Installation::Missing);
+        }
+        Ok(if self.list_installed(Kind::Formula, token)? {
+            Installation::Present(None)
+        } else {
+            Installation::Missing
+        })
     }
 
     fn inventory_root(&self, flag: &str) -> Result<PathBuf, Fail> {
@@ -248,11 +271,13 @@ impl<'a> Brew<'a> {
 
     fn inspect(&self, kind: Kind, token: &str) -> Result<Installation, Fail> {
         let Some((tap, name)) = token.rsplit_once('/') else {
-            return if self.list_installed(kind, token)? {
-                let version = self.list_version(kind, token)?.map(|(_, version)| version);
-                Ok(Installation::Present(version))
-            } else {
-                Ok(Installation::Missing)
+            return match kind {
+                Kind::Formula => self.inspect_untapped_formula(token),
+                Kind::Cask if self.list_installed(kind, token)? => {
+                    let version = self.list_version(kind, token)?.map(|(_, version)| version);
+                    Ok(Installation::Present(version))
+                }
+                Kind::Cask => Ok(Installation::Missing),
             };
         };
 

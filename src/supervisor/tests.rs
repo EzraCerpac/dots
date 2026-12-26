@@ -1273,3 +1273,148 @@ fn check_terminal_reclaim(ctx: &crate::Ctx, supervisor: &Supervisor<'_>) {
         assert_eq!(tty_modes().c_lflag, original.c_lflag);
     }
 }
+
+#[test]
+fn a_conversation_carries_replies_larger_than_a_pipe() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    let supervisor = Supervisor::new(&ctx, Mode::Direct);
+    let command = shell(
+        r#"while read -r size; do head -c "$size" /dev/zero; done; echo noise >&2"#,
+        &[],
+    );
+    let mut conversation = supervisor.converse(command).unwrap();
+    for size in [1, 1 << 20, 0, 3] {
+        writeln!(conversation, "{size}").unwrap();
+        let mut reply = vec![1; size];
+        conversation.read_exact(&mut reply).unwrap();
+        assert!(reply.iter().all(|&byte| byte == 0));
+    }
+    assert!(conversation.finish().unwrap());
+
+    let mut dead = supervisor.converse(shell("exit 0", &[])).unwrap();
+    assert_eq!(dead.read(&mut [0]).unwrap(), 0);
+    assert!(dead.finish().unwrap());
+    let failed = supervisor.converse(shell("exit 7", &[])).unwrap();
+    assert!(!failed.finish().unwrap());
+    assert!(!supervisor.complete(None, 0, || {}).cancelled);
+}
+
+#[test]
+fn cancellation_ends_a_conversation_and_its_process_group() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    let supervisor = Supervisor::new(&ctx, Mode::Direct);
+    let command = shell("trap '' INT TERM; sleep 60 & echo $!; wait; wait", &[]);
+    let mut conversation = supervisor.converse(command).unwrap();
+    let mut pid = Vec::new();
+    while pid.last() != Some(&b'\n') {
+        let mut byte = [0];
+        conversation.read_exact(&mut byte).unwrap();
+        pid.push(byte[0]);
+    }
+    let pid: libc::pid_t = String::from_utf8(pid).unwrap().trim().parse().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            supervisor.state().cancel(Some(libc::SIGINT), None);
+        });
+        // `read_exact` retries an `Interrupted` error forever.
+        assert!(conversation.read_exact(&mut [0]).is_err());
+    });
+    assert!(conversation.write_all(b"x").is_err());
+    drop(conversation);
+    assert!(wait_until(|| unsafe { libc::kill(pid, 0) } == -1));
+    assert!(supervisor.complete(None, 0, || {}).cancelled);
+}
+
+#[test]
+fn a_conversation_ends_with_a_child_that_stays_after_its_pipes_close() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    let supervisor = Supervisor::new(&ctx, Mode::Direct);
+    let limit = Duration::from_secs(20);
+    // Each child would outlive the limit, but not hold the test up forever.
+    let command = |pipe| shell(&format!("exec {pipe}; echo; exec sleep 30"), &[]);
+
+    let start = Instant::now();
+    let mut ended = supervisor.converse(command("1>&-")).unwrap();
+    assert!(ended.read(&mut [0]).is_err());
+    drop(ended);
+    assert!(start.elapsed() < limit, "end of output");
+
+    let start = Instant::now();
+    let mut broken = supervisor.converse(command("0<&-")).unwrap();
+    broken.read_exact(&mut [0]).unwrap();
+    assert!(broken.write_all(b"x").is_err());
+    drop(broken);
+    assert!(start.elapsed() < limit, "broken pipe");
+
+    let start = Instant::now();
+    let mut deaf = supervisor.converse(command("2>&-")).unwrap();
+    deaf.read_exact(&mut [0]).unwrap();
+    assert!(deaf.finish().is_err());
+    assert!(start.elapsed() < limit, "finish");
+    assert!(!supervisor.complete(None, 0, || {}).cancelled);
+}
+
+/// Cancels a test that would otherwise wait for its child forever.
+fn within_ten_seconds<T>(supervisor: &Supervisor<'_>, exercise: impl FnOnce() -> T) -> T {
+    std::thread::scope(|scope| {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            if finished.recv_timeout(Duration::from_secs(10))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                supervisor.state().cancel(Some(libc::SIGINT), None);
+            }
+        });
+        let result = exercise();
+        drop(done);
+        result
+    })
+}
+
+fn assert_unanswered(script: &str) {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    let supervisor = Supervisor::new(&ctx, Mode::Direct);
+    within_ten_seconds(&supervisor, || {
+        let mut conversation = supervisor.converse(shell(script, &[])).unwrap();
+        conversation.idle_limit = Duration::from_millis(500);
+        writeln!(conversation, "first").unwrap();
+        let mut reply = [0; 6];
+        let error = conversation.read_exact(&mut reply).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    });
+    assert!(!supervisor.complete(None, 0, || {}).cancelled);
+}
+
+#[test]
+fn a_conversation_refuses_a_child_that_buffers_its_replies() {
+    assert_unanswered(r#"replies=$(cat); echo "$replies""#);
+}
+
+#[test]
+fn a_conversation_refuses_a_child_that_swallows_a_request() {
+    assert_unanswered("while read -r request; do :; done");
+}
+
+#[test]
+fn a_conversation_waits_for_a_reply_that_keeps_arriving() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    let supervisor = Supervisor::new(&ctx, Mode::Direct);
+    let script =
+        "while read -r request; do for part in 1 2 3 4 5 6; do sleep 0.4; printf x; done; done";
+    let mut conversation = supervisor.converse(shell(script, &[])).unwrap();
+    conversation.idle_limit = Duration::from_millis(1500);
+    let start = Instant::now();
+    for _ in 0..2 {
+        writeln!(conversation, "next").unwrap();
+        conversation.read_exact(&mut [0; 6]).unwrap();
+    }
+    assert!(start.elapsed() > conversation.idle_limit);
+    assert!(conversation.finish().unwrap());
+    assert!(!supervisor.complete(None, 0, || {}).cancelled);
+}

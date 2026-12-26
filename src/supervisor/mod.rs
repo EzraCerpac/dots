@@ -1,4 +1,5 @@
 //! Native stage and probe lifecycle, plus the plain and verbose up presentation.
+mod conversation;
 mod groups;
 mod logs;
 mod pipe;
@@ -24,6 +25,7 @@ use pipe::{Console, Pipes};
 use signals::Signals;
 use terminal::{TerminalJob, foreground_terminal};
 
+pub(crate) use conversation::Conversation;
 pub(crate) use logs::remove_run_logs;
 pub(crate) use pipe::nonblocking;
 pub use pipe::output_writer;

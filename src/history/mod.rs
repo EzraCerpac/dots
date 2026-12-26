@@ -97,13 +97,17 @@ fn publish(native: &Native<'_, '_>) -> Result<(), Fail> {
     let transport = native.destinations(Some(&store), &origin, expected, &vars)?;
     tracked::capture_paths(native, Some(&branch))?.check_binding(paths.binding(), false)?;
     native.require_no_pending_operations()?;
-    let probe = |args: &[&str], access: publication::GitAccess<'_>| {
+    let diagnostic = "could not verify the history publication range";
+    let git = |args: &[&str], access: publication::GitAccess<'_>| {
         let mut git = native.git(Some(&store))?;
         if let Some(parameters) = publication::git_parameters(access, git.get_envs()) {
             git.env("GIT_CONFIG_PARAMETERS", parameters);
         }
         git.envs(publication::git_environment(access)).args(args);
-        let diagnostic = "could not verify the history publication range";
+        Ok(git)
+    };
+    let probe = |args: &[&str], access: publication::GitAccess<'_>| {
+        let git = git(args, access)?;
         if access.is_local() {
             native.probe(git, diagnostic)
         } else {
@@ -122,6 +126,12 @@ fn publish(native: &Native<'_, '_>) -> Result<(), Fail> {
     } else {
         publication::preflight(
             probe,
+            |args| {
+                native
+                    .run
+                    .converse(git(args, publication::GitAccess::Local)?)
+                    .map_err(|_| blocked(diagnostic))
+            },
             &branch,
             &origin,
             &saved,
@@ -163,6 +173,12 @@ fn publish(native: &Native<'_, '_>) -> Result<(), Fail> {
         return Err(pending());
     }
     Ok(())
+}
+
+impl publication::Conversation for crate::supervisor::Conversation<'_> {
+    fn finish(self) -> std::io::Result<bool> {
+        self.finish()
+    }
 }
 
 fn remote_checkpoint(

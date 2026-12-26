@@ -4,11 +4,15 @@ mod support;
 mod publication;
 
 use std::fs;
+use std::io::{self, Read, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Child, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use dots_cli::{Fail, config};
+use nix::libc;
 use publication::{GitAccess, HttpPolicy, git_environment, git_parameters};
 use support::{FixtureCommand, World};
 
@@ -24,6 +28,7 @@ struct History {
     remote: PathBuf,
     origin: String,
     recipient: String,
+    environment: Vec<(&'static str, &'static str)>,
 }
 
 impl History {
@@ -40,6 +45,7 @@ impl History {
             remote,
             origin,
             recipient: String::new(),
+            environment: Vec::new(),
         };
         let key = history.world.home().join("throwaway-age-key");
         ok(history.command("age-keygen").arg("-o").arg(&key));
@@ -94,6 +100,7 @@ impl History {
             .env("MISE_OFFLINE", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(self.environment.iter().copied())
             .stdin(Stdio::null());
     }
 
@@ -180,6 +187,7 @@ exec "$FIXTURE_REAL_GIT" "$@"
     fn preflight(&self) -> Result<(), Fail> {
         publication::preflight(
             |args, access| self.probe(args, access),
+            |args| self.converse(args),
             BRANCH,
             &self.origin,
             &self.tip(&self.store, "refs/heads/main"),
@@ -196,6 +204,18 @@ exec "$FIXTURE_REAL_GIT" "$@"
         cmd.envs(git_environment(access))
             .args(args)
             .output()
+            .map_err(|_| Fail::new(1, "fixture Git did not run"))
+    }
+
+    fn converse(&self, args: &[&str]) -> Result<FixtureConversation, Fail> {
+        self.git(&self.store)
+            .envs(git_environment(GitAccess::Local))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(FixtureConversation)
             .map_err(|_| Fail::new(1, "fixture Git did not run"))
     }
 
@@ -233,6 +253,38 @@ exec "$FIXTURE_REAL_GIT" "$@"
             ok(self.git(&self.store).args(["count-objects", "-v"])).stdout
         );
         self.empty_remote(old);
+    }
+}
+
+struct FixtureConversation(Child);
+
+impl io::Read for FixtureConversation {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.stdout.as_mut().unwrap().read(bytes)
+    }
+}
+
+impl io::Write for FixtureConversation {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.stdin.as_mut().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl publication::Conversation for FixtureConversation {
+    fn finish(mut self) -> io::Result<bool> {
+        drop(self.0.stdin.take());
+        Ok(self.read(&mut [0])? == 0 && self.0.wait()?.success())
+    }
+}
+
+impl Drop for FixtureConversation {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -535,6 +587,7 @@ fn new_changed_destination_tip_refuses() {
             }
             history.probe(args, access)
         },
+        |args| history.converse(args),
         BRANCH,
         &history.origin,
         &tip,
@@ -769,6 +822,7 @@ fn new_split_routes_refuse_before_any_remote_contact() {
                 .output()
                 .map_err(|_| Fail::new(1, "fixture Git did not run"))
         },
+        |args| history.converse(args),
         BRANCH,
         origin,
         &tip,
@@ -787,7 +841,7 @@ fn new_only_ref_queries_allow_git_transport_and_do_not_prompt() {
     publication::preflight(
         |args, access| {
             // This checkpoint has only a host-scoped payload.
-            assert!(!matches!(args, ["rev-list", _, "--"]));
+            assert!(!args.contains(&"--parents"));
             let mut cmd = history.git(&history.store);
             cmd.env("GIT_TERMINAL_PROMPT", "1")
                 .envs(git_environment(access))
@@ -807,6 +861,7 @@ fn new_only_ref_queries_allow_git_transport_and_do_not_prompt() {
             cmd.output()
                 .map_err(|_| Fail::new(1, "fixture Git did not run"))
         },
+        |args| history.converse(args),
         BRANCH,
         &history.origin,
         &tip,
@@ -891,11 +946,12 @@ fn new_unscoped_config_retains_tracked_provenance_from_a_published_merge_parent(
     let walks = std::cell::RefCell::new(Vec::new());
     let refusal = publication::preflight(
         |args, access| {
-            if let ["rev-list", id, "--"] = args {
+            if let ["rev-list", "--timestamp", "--parents", id, "--"] = args {
                 walks.borrow_mut().push(id.to_string());
             }
             history.probe(args, access)
         },
+        |args| history.converse(args),
         BRANCH,
         &history.origin,
         &merge,
@@ -908,7 +964,7 @@ fn new_unscoped_config_retains_tracked_provenance_from_a_published_merge_parent(
         )),
         "{refusal}"
     );
-    assert_eq!(walks.into_inner(), [independent, merge]);
+    assert_eq!(walks.into_inner(), [merge]);
     assert_eq!(history.tip(&history.remote, REMOTE_REF), old);
 }
 
@@ -929,11 +985,12 @@ fn new_plain_unscoped_config_without_tracked_provenance_is_allowed() {
     let refusal = publication::preflight(
         |args, access| {
             let mut output = history.probe(args, access)?;
-            if matches!(args, ["rev-list", _, "--"]) {
+            if args.contains(&"--parents") {
                 output.stdout.extend_from_slice(b"bad-ancestor\n");
             }
             Ok(output)
         },
+        |args| history.converse(args),
         BRANCH,
         &history.origin,
         &checkpoint,
@@ -1001,6 +1058,7 @@ fn new_per_origin_git_service_override_is_ambiguous() {
                     .output()
                     .map_err(|_| Fail::new(1, "fixture Git did not run"))
             },
+            |args| history.converse(args),
             BRANCH,
             &history.origin,
             &tip,
@@ -1137,7 +1195,15 @@ fn new_http_slash_scoped_redirect_cannot_supply_remote_ancestry() {
             );
             history.probe(args, access)
         };
-        let refusal = publication::preflight(probe, BRANCH, &origin, &tip, false).unwrap_err();
+        let refusal = publication::preflight(
+            probe,
+            |args| history.converse(args),
+            BRANCH,
+            &origin,
+            &tip,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(refusal.status, 1);
         assert!(
             refusal
@@ -1332,6 +1398,7 @@ fn new_configured_ssh_audits_full_local_ancestry_without_probing_the_wrapper() {
                         .output()
                         .map_err(|_| Fail::new(1, "fixture Git did not run"))
                 },
+                |args| history.converse(args),
                 BRANCH,
                 origin,
                 &tip,
@@ -1355,6 +1422,7 @@ fn new_cleartext_http_audits_full_ancestry_without_an_initial_ref_query() {
             assert!(access.is_local(), "initial audit attempted a remote query");
             history.probe(args, access)
         },
+        |args| history.converse(args),
         BRANCH,
         "http://fixture.invalid/state.git",
         &tip,
@@ -1379,6 +1447,7 @@ fn new_unverified_http_scope_audits_full_local_ancestry_before_network() {
                 GitAccess::Local => history.probe(args, access),
                 _ => panic!("an unverified HTTP route must not supply ref ancestry"),
             },
+            |args| history.converse(args),
             BRANCH,
             "http://%31%32%37.0.0.1:9/fixture",
             tip,
@@ -1450,4 +1519,962 @@ fn new_age_ssh_recipient_stanzas_require_the_builtin_fields() {
     ] {
         assert!(!publication::age_file(&raw(&args, body)));
     }
+}
+
+/// `dots backup` with BATCH, a shell fragment, in place of the audit's
+/// `git cat-file --batch`. Every other Git call is logged with its parent.
+fn backup_with_batch<'a>(history: &'a History, batch: &str) -> (FixtureCommand<'a>, PathBuf) {
+    let base = history.world.base();
+    let bin = base.join("batch-git");
+    fs::create_dir_all(&bin).unwrap();
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\necho \"$PPID $*\" >> \"$FIXTURE_GIT_LOG\"\n\
+             case \" $* \" in *' cat-file --batch '*)\n{batch}\n;; esac\n\
+             exec \"$FIXTURE_REAL_GIT\" \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let real_git = text(ok(history.command("sh").args(["-c", "command -v git"])));
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let log = base.join("batch-git-log");
+    fs::write(&log, "").unwrap();
+    let mut cmd = history.dots();
+    cmd.arg("backup")
+        .env("PATH", path)
+        .env("FIXTURE_REAL_GIT", real_git)
+        .env("FIXTURE_GIT_LOG", &log)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    (cmd, log)
+}
+
+#[test]
+fn new_audit_git_processes_do_not_grow_with_checkpoints() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let mut tip = history.save();
+    let processes = || {
+        let (mut backup, log) = backup_with_batch(&history, "");
+        let backup = backup.spawn().unwrap();
+        let parent = format!("{} ", backup.id());
+        let output = backup.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with(&parent))
+            .count()
+    };
+    processes();
+
+    // Each new checkpoint has a payload of its own to audit.
+    let live = history.world.home().join("fixture/payload");
+    let mut publish = |checkpoints: usize| {
+        for _ in 0..checkpoints {
+            fs::write(&live, format!("{PAYLOAD}{tip}")).unwrap();
+            let next = history.save();
+            assert_ne!(next, tip);
+            tip = next;
+        }
+        let count = processes();
+        assert_eq!(history.tip(&history.remote, REMOTE_REF), tip);
+        count
+    };
+    assert_eq!(publish(1), publish(6));
+}
+
+#[test]
+fn new_batch_death_refuses_before_native_sync() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let tip = history.save();
+    for (batch, diagnostic) in [
+        ("exit 0", "cannot verify history path"),
+        // Dies within an object, with a successful status.
+        (
+            "read -r name; echo \"$name\" | \"$FIXTURE_REAL_GIT\" \"$@\" | head -c 60; exit 0",
+            "cannot verify history path",
+        ),
+        // Dies after it has answered everything.
+        (
+            "\"$FIXTURE_REAL_GIT\" \"$@\"; exit 1",
+            "could not finish reading saved history",
+        ),
+        (
+            "\"$FIXTURE_REAL_GIT\" \"$@\"; echo trailing; exit 0",
+            "could not finish reading saved history",
+        ),
+    ] {
+        let (mut backup, log) = backup_with_batch(&history, batch);
+        let refused = backup.output().unwrap();
+        assert_eq!(refused.status.code(), Some(1), "{batch}: {refused:?}");
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains(diagnostic), "{batch}: {stderr}");
+        assert!(stderr.contains("separate MISE_STATE_DIR"));
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains("cat-file --batch") && !log.contains(" push "));
+        history.empty_remote(&tip);
+    }
+}
+
+#[test]
+fn new_interrupt_during_the_audit_stops_its_reader_and_publishes_nothing() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let tip = history.save();
+    let ready = history.world.base().join("batch-pid");
+    let (mut backup, log) = backup_with_batch(
+        &history,
+        "trap '' INT TERM; echo $$ > \"$FIXTURE_READY\"; while :; do sleep 1; done",
+    );
+    let backup = backup.env("FIXTURE_READY", &ready).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let reader = loop {
+        if let Ok(pid) = fs::read_to_string(&ready)
+            && let Ok(pid) = pid.trim_end().parse::<libc::pid_t>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the audit did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        unsafe { libc::kill(backup.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let output = backup.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert_eq!(unsafe { libc::kill(reader, 0) }, -1);
+    assert!(!fs::read_to_string(log).unwrap().contains(" push "));
+    history.empty_remote(&tip);
+}
+
+/// The first conversation gives scripted output, and fails the test if the
+/// audit reads on after its end. Any later one is real.
+enum Scripted {
+    Reply(Box<dyn io::Read>, bool),
+    Real(FixtureConversation),
+}
+
+impl io::Read for Scripted {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Reply(reply, ends) => {
+                let count = reply.read(bytes)?;
+                assert!(count != 0 || *ends, "the audit read past a refused header");
+                Ok(count)
+            }
+            Self::Real(real) => real.read(bytes),
+        }
+    }
+}
+
+impl io::Write for Scripted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Reply(..) => Ok(bytes.len()),
+            Self::Real(real) => real.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl publication::Conversation for Scripted {
+    fn finish(self) -> io::Result<bool> {
+        match self {
+            Self::Reply(..) => Ok(true),
+            Self::Real(real) => real.finish(),
+        }
+    }
+}
+
+fn preflight_after(
+    history: &History,
+    tip: &str,
+    reply: impl io::Read + 'static,
+    ends: bool,
+) -> Result<(), Fail> {
+    let first = std::cell::RefCell::new(Some(Scripted::Reply(Box::new(reply), ends)));
+    publication::preflight(
+        |args, access| history.probe(args, access),
+        |args| match first.borrow_mut().take() {
+            Some(first) => Ok(first),
+            None => history.converse(args).map(Scripted::Real),
+        },
+        BRANCH,
+        &history.origin,
+        tip,
+        false,
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn new_unusable_batch_replies_refuse() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let tip = history.save();
+    let oid = "1".repeat(40);
+    for (reply, ends) in [
+        (format!("{oid} missing\n"), false),
+        (format!("{oid} tree -1\n"), false),
+        (format!("{oid} tree 1 extra\n"), false),
+        (format!("{} tree 1\n", "0".repeat(40)), false),
+        ("x".repeat(100_000), false),
+        (String::new(), true),
+        (format!("{oid} tree 9"), true),
+        (format!("{oid} tree 9\n100644 a"), true),
+        (format!("{oid} tree 8\n100644 a"), true),
+        (format!("{oid} tree 8\n100644 ab"), true),
+        (format!("{oid} blob 8\n100644 a"), true),
+        // A whole tree without a checkpoint's files.
+        (format!("{oid} tree 0\n\n"), true),
+    ] {
+        let script = io::Cursor::new(reply.clone().into_bytes());
+        let refusal = preflight_after(&history, &tip, script, ends).unwrap_err();
+        let expected =
+            format!("cannot verify history path \"<checkpoint tree>\" in checkpoint {tip}");
+        assert!(
+            refusal.diagnostic.contains(&expected),
+            "{reply:?}: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn new_unusual_trees_are_left_to_git() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let tip = history.save();
+    let oid = "1".repeat(40);
+    let size = 256 * 1024 * 1024 + 1;
+    let oversized = io::Cursor::new(format!("{oid} tree {size}\n"))
+        .chain(io::repeat(0).take(size))
+        .chain(&b"\n"[..]);
+    preflight_after(&history, &tip, oversized, false).unwrap();
+    let id = "o".repeat(20);
+    for reply in [
+        format!("{tip}^{{tree}} missing\n"),
+        format!("{oid} blob 1\nx\n"),
+        format!("{oid} tree 9\n100644 a\0\n"),
+        format!("{oid} tree 29\n+00644 a\0{id}\n"),
+        format!("{oid} tree 28\n100644 \0{id}\n"),
+        format!("{oid} tree 58\n100644 b\0{id}100644 a\0{id}\n"),
+    ] {
+        let script = io::Cursor::new(reply.clone().into_bytes());
+        preflight_after(&history, &tip, script, false)
+            .unwrap_or_else(|refusal| panic!("{reply:?}: {refusal}"));
+    }
+}
+
+/// Replace main with a root checkpoint that has BASE's tree and raw ENTRIES,
+/// which Git's own commands would refuse to write.
+fn raw_checkpoint(history: &History, base: &str, entries: &[(&str, &str, &str)]) -> String {
+    let mut tree =
+        ok(history
+            .git(&history.store)
+            .args(["cat-file", "tree", &format!("{base}^{{tree}}")]))
+        .stdout;
+    for (mode, name, oid) in entries {
+        tree.extend(format!("{mode} {name}\0").as_bytes());
+        tree.extend(
+            (0..oid.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&oid[at..at + 2], 16).unwrap()),
+        );
+    }
+    let input = history.world.base().join("raw-tree");
+    fs::write(&input, tree).unwrap();
+    let tree = text(ok(history
+        .git(&history.store)
+        .args(["hash-object", "-t", "tree", "-w", "--literally", "--stdin"])
+        .stdin(Stdio::from(fs::File::open(&input).unwrap()))));
+    let checkpoint = text(ok(history.git(&history.store).args([
+        "commit-tree",
+        &tree,
+        "-m",
+        "synthetic raw tree",
+    ])));
+    ok(history
+        .git(&history.store)
+        .args(["update-ref", "refs/heads/main", &checkpoint]));
+    checkpoint
+}
+
+fn store_blob(history: &History, data: &[u8]) -> String {
+    let input = history.world.base().join("raw-blob");
+    fs::write(&input, data).unwrap();
+    text(ok(history
+        .git(&history.store)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::from(fs::File::open(&input).unwrap()))))
+}
+
+#[test]
+fn new_malformed_entries_and_wrong_object_types_refuse() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let base = history.save();
+    let tree = history.tip(&history.store, &format!("{base}^{{tree}}"));
+    let blob = store_blob(&history, PAYLOAD.as_bytes());
+    let absent = "1".repeat(40);
+    for (entries, diagnostic) in [
+        // Git overlooks that this mode does not fit.
+        (
+            &[("40000100644", "home", blob.as_str())][..],
+            "encrypted payload at \"home\"",
+        ),
+        (&[("100644", "home", &tree)], "path \"home\""),
+        (&[("100644", "home", &absent)], "path \"home\""),
+        (&[("160000", "home", &blob)], "path \"home\""),
+        (&[("100644", "..", &blob)], "path \"..\""),
+        (&[("40000", "home", &blob)], "path \"<checkpoint tree>\""),
+        (&[("40000", "home", &absent)], "path \"<checkpoint tree>\""),
+        (
+            &[("100644", "home/x", &blob)],
+            "encrypted payload at \"home/x\"",
+        ),
+        (
+            &[("100644", "home", &blob), ("100644", "home", &blob)],
+            "path \"<duplicate tree entry>\"",
+        ),
+        // Git reads any regular mode as 100644 or 100755.
+        (
+            &[("100664", "home", &blob)],
+            "encrypted payload at \"home\"",
+        ),
+        (
+            &[("100755", "home", &blob)],
+            "encrypted payload at \"home\"",
+        ),
+    ] {
+        let checkpoint = raw_checkpoint(&history, &base, entries);
+        let refusal = history.preflight().unwrap_err();
+        assert!(
+            refusal
+                .diagnostic
+                .contains(&format!("{diagnostic} in checkpoint {checkpoint}")),
+            "{entries:?}: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn new_format_marker_over_its_size_limit_refuses() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let base = history.save();
+    let index = history.world.base().join("marker-index");
+    for (size, accepted) in [(65536, true), (65537, false)] {
+        let git = || {
+            let mut cmd = history.git(&history.store);
+            cmd.env("GIT_INDEX_FILE", &index);
+            cmd
+        };
+        let mut marker = b"format = 1\n#".to_vec();
+        marker.resize(size, b'x');
+        let oid = store_blob(&history, &marker);
+        let path = ".mise-history/format.toml";
+        ok(git().args(["read-tree", &base]));
+        ok(git().args(["update-index", "--cacheinfo", "100644", &oid, path]));
+        let tree = text(ok(git().arg("write-tree")));
+        let checkpoint = text(ok(git().args(["commit-tree", &tree, "-m", "marker"])));
+        ok(git().args(["update-ref", "refs/heads/main", &checkpoint]));
+        let result = history.preflight();
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        if let Err(refusal) = result {
+            assert!(refusal.diagnostic.contains(path), "{refusal}");
+        }
+    }
+}
+
+#[test]
+fn new_sha256_history_is_audited_through_every_tree() {
+    let mut history = History::new();
+    history.configure(Some(true), true);
+    let source = history.save();
+    let sha1 = history.store.clone();
+    history.store = history.world.base().join("sha256.git");
+    ok(history
+        .git(&history.store)
+        .args(["init", "--bare", "--object-format=sha256"]));
+    let index = history.world.base().join("sha256-index");
+    let git = || {
+        let mut cmd = history.git(&history.store);
+        cmd.env("GIT_INDEX_FILE", &index);
+        cmd
+    };
+    for path in [
+        ".mise-history/format.toml",
+        ".mise-history/manifest.json",
+        HOST_SCOPED,
+    ] {
+        let oid = store_blob(&history, &history.object(&sha1, &source, path));
+        assert_eq!(oid.len(), 64);
+        ok(git().args(["update-index", "--add", "--cacheinfo", "100644", &oid, path]));
+    }
+    let commit = || {
+        let tree = text(ok(git().arg("write-tree")));
+        let checkpoint = text(ok(git().args(["commit-tree", &tree, "-m", "sha256"])));
+        ok(git().args(["update-ref", "refs/heads/main", &checkpoint]));
+        checkpoint
+    };
+    commit();
+    history.preflight().unwrap();
+    let oid = store_blob(&history, PAYLOAD.as_bytes());
+    ok(git().args([
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "100644",
+        &oid,
+        UNSCOPED,
+    ]));
+    let plaintext = commit();
+    let refusal = history.preflight().unwrap_err();
+    assert!(refusal.diagnostic.contains(&format!(
+        "plaintext or invalid encrypted payload at {UNSCOPED:?} in checkpoint {plaintext}"
+    )));
+}
+
+#[test]
+fn new_trees_deeper_than_git_would_list_refuse() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let base = history.save();
+    // Plaintext at the bottom shows whether the walk arrived there.
+    for (depth, limit, arrives) in [
+        (64, None, true),
+        (65, None, true),
+        (65, Some("65"), true),
+        (65, Some("64"), false),
+        (2048, None, true),
+        (2049, None, false),
+        (20_000, Some("30000"), true),
+    ] {
+        let path = format!("home/{}f", "a/".repeat(depth - 1));
+        let input = history.world.base().join("deep-import");
+        fs::write(
+            &input,
+            format!(
+                "commit refs/heads/main\ncommitter a <a@fixture.invalid> 1 +0000\ndata 1\nx\n\
+                 from {base}\nM 100644 inline {path}\ndata 1\nx\n\n"
+            ),
+        )
+        .unwrap();
+        ok(history
+            .git(&history.store)
+            .args(["-c", "core.maxTreeDepth=30000"])
+            .args(["fast-import", "--quiet", "--force"])
+            .stdin(Stdio::from(fs::File::open(&input).unwrap())));
+        if let Some(limit) = limit {
+            ok(history
+                .git(&history.store)
+                .args(["config", "core.maxTreeDepth", limit]));
+        }
+        let listed = history
+            .git(&history.store)
+            .args(["ls-tree", "-r", "refs/heads/main"])
+            .output()
+            .unwrap();
+        assert_eq!(listed.status.success(), arrives, "{depth}");
+        let refusal = history.preflight().unwrap_err();
+        let expected = if arrives {
+            format!("plaintext or invalid encrypted payload at {path:?}")
+        } else {
+            "cannot verify history path \"<checkpoint tree>\"".to_owned()
+        };
+        assert!(refusal.diagnostic.starts_with(&expected), "{depth}");
+        if limit.is_some() {
+            ok(history
+                .git(&history.store)
+                .args(["config", "--unset", "core.maxTreeDepth"]));
+        }
+    }
+}
+
+/// Delivers junk in the same read as the end of the LAST reply.
+struct Trailing {
+    inner: FixtureConversation,
+    requests: std::rc::Rc<std::cell::Cell<usize>>,
+    last: usize,
+    tail: Option<io::Cursor<Vec<u8>>>,
+}
+
+impl io::Read for Trailing {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.requests.get() < self.last {
+            return self.inner.read(bytes);
+        }
+        if self.tail.is_none() {
+            drop(self.inner.0.stdin.take());
+            let mut tail = Vec::new();
+            self.inner.read_to_end(&mut tail)?;
+            tail.extend_from_slice(b"trailing\n");
+            assert!(tail.len() < bytes.len());
+            self.tail = Some(io::Cursor::new(tail));
+        }
+        self.tail.as_mut().unwrap().read(bytes)
+    }
+}
+
+impl io::Write for Trailing {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.requests.set(self.requests.get() + 1);
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl publication::Conversation for Trailing {
+    fn finish(self) -> io::Result<bool> {
+        self.inner.finish()
+    }
+}
+
+#[test]
+fn new_output_buffered_with_the_last_object_refuses() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let tip = history.save();
+    let requests = std::rc::Rc::new(std::cell::Cell::new(0));
+    let audit = |last| {
+        requests.set(0);
+        publication::preflight(
+            |args, access| history.probe(args, access),
+            |args| {
+                Ok(Trailing {
+                    inner: history.converse(args)?,
+                    requests: requests.clone(),
+                    last,
+                    tail: None,
+                })
+            },
+            BRANCH,
+            &history.origin,
+            &tip,
+            false,
+        )
+    };
+    audit(usize::MAX).unwrap();
+    let refusal = audit(requests.get()).unwrap_err();
+    assert!(
+        refusal
+            .diagnostic
+            .contains("could not finish reading saved history"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn new_ancestry_is_visited_in_the_order_of_a_plain_rev_list() {
+    let history = History::new();
+    let repo = history.world.base().join("graphs.git");
+    ok(history.git(&repo).args(["init", "--bare"]));
+    let mut state = 1_u64;
+    let mut random = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % below
+    };
+    for graph in 0..4 {
+        let mut import = String::new();
+        for commit in 0..24_usize {
+            // Few distinct dates give ties, and any may precede its parents'.
+            let date = [0, 5, 5, 6, 7, 1000][random(6)];
+            import.push_str(&format!(
+                "commit refs/heads/g{graph}-{commit}\nmark :{}\n\
+                 committer a <a@fixture.invalid> {date} +0000\ndata 1\nx\n",
+                commit + 1
+            ));
+            let mut parents: Vec<usize> = (0..random(4))
+                .map(|_| commit.saturating_sub(1 + random(6)) + 1)
+                .filter(|&parent| parent <= commit)
+                .collect();
+            parents.sort_unstable();
+            parents.dedup();
+            for (index, parent) in parents.iter().enumerate() {
+                let verb = if index == 0 { "from" } else { "merge" };
+                import.push_str(&format!("{verb} :{parent}\n"));
+            }
+            import.push('\n');
+        }
+        let input = history.world.base().join("graph-import");
+        fs::write(&input, import).unwrap();
+        ok(history
+            .git(&repo)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::from(fs::File::open(&input).unwrap())));
+        let listing =
+            ok(history
+                .git(&repo)
+                .args(["rev-list", "--timestamp", "--parents", "--all", "--"]))
+            .stdout;
+        let ancestry = publication::Ancestry::parse(&listing).unwrap();
+        for start in 0..ancestry.commits.len() {
+            let mut walk = publication::Walk::default();
+            walk.reach(&ancestry.commits, start);
+            let mut order = Vec::new();
+            while let Some(at) = walk.next() {
+                order.push(ancestry.commits[at].id.as_str());
+                for &parent in &ancestry.commits[at].parents {
+                    walk.reach(&ancestry.commits, parent);
+                }
+            }
+            let expected = text(ok(history.git(&repo).args(["rev-list", order[0], "--"])));
+            assert_eq!(order, expected.lines().collect::<Vec<_>>(), "graph {graph}");
+        }
+    }
+}
+
+#[test]
+fn new_unreadable_published_ancestor_refuses_only_before_a_tracked_one() {
+    let history = History::new();
+    with_unscoped_config(&history);
+    let config = history.world.root().join("config.toml");
+    let input = fs::read_to_string(&config).unwrap();
+    fs::write(&config, input.replace("encrypt = false", "encrypt = true")).unwrap();
+    let path = "config/fixture/payload";
+    let saved = history.save();
+    assert!(
+        history
+            .object(&history.store, &saved, path)
+            .starts_with(b"mise-encrypted-file-v1\n")
+    );
+    history.configure(None, false);
+    let untracked = history.save();
+
+    let index = history.world.base().join("order-index");
+    let git = || {
+        let mut cmd = history.git(&history.store);
+        cmd.env("GIT_INDEX_FILE", &index);
+        cmd
+    };
+    let commit = |manifest: &str, date: &str, parents: &[&str]| {
+        ok(git().args(["read-tree", &saved]));
+        ok(git().args([
+            "update-index",
+            "--cacheinfo",
+            "100644",
+            manifest,
+            ".mise-history/manifest.json",
+        ]));
+        let tree = text(ok(git().arg("write-tree")));
+        let mut cmd = git();
+        cmd.env("GIT_COMMITTER_DATE", format!("@{date} +0000"))
+            .args(["commit-tree", &tree, "-m", "synthetic order"]);
+        for parent in parents {
+            cmd.args(["-p", parent]);
+        }
+        text(ok(&mut cmd))
+    };
+    let manifest =
+        |id: &str| history.tip(&history.store, &format!("{id}:.mise-history/manifest.json"));
+    let unreadable = store_blob(&history, b"{}");
+    for (date, accepted) in [("100", false), ("10", true)] {
+        // The merge reaches the unreadable parent directly, and again through
+        // the tracked one. Only its date decides which comes first.
+        let malformed = commit(&unreadable, date, &[]);
+        let tracked = commit(&manifest(&saved), "50", &[&malformed]);
+        let merge = commit(&manifest(&untracked), "200", &[&malformed, &tracked]);
+        ok(git().args([
+            "push",
+            "--force",
+            &history.origin,
+            &format!("{tracked}:{REMOTE_REF}"),
+        ]));
+        ok(git().args(["update-ref", "refs/heads/main", &merge]));
+        let result = history.preflight();
+        assert_eq!(result.is_ok(), accepted, "{date}: {result:?}");
+        if let Err(refusal) = result {
+            assert!(
+                refusal.diagnostic.contains(&format!(
+                    "cannot verify history path {path:?} in checkpoint {merge}"
+                )),
+                "{refusal}"
+            );
+        }
+    }
+}
+
+#[test]
+fn new_interrupt_typed_at_a_reader_with_the_terminal_keeps_its_status() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let tip = history.save();
+    for on_interrupt in ["exit 42", "echo stopped; exit 42"] {
+        // Stop within a reply, as a wrapper that prompts would.
+        let (mut backup, log) = backup_with_batch(
+            &history,
+            &format!(
+                "trap '{on_interrupt}' INT; printf 1111\n\
+                 while :; do IFS= read -r line </dev/tty; done"
+            ),
+        );
+        let (mut master, mut slave) = (-1, -1);
+        // openpty initializes both owned descriptors without optional data.
+        let (mut terminal, tty) = unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+        };
+        backup
+            .stdin(tty.try_clone().unwrap())
+            .stdout(tty.try_clone().unwrap())
+            .stderr(tty);
+        unsafe {
+            assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            assert_eq!(libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK), 0);
+            backup.pre_exec(|| {
+                if libc::setsid() < 0
+                    || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = backup.spawn().unwrap();
+        // Only dots and the terminal itself still hold the other end.
+        backup
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let group = unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) };
+            if group > 0 && group != child.id() as libc::pid_t {
+                break;
+            }
+            if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+                let _ = child.kill();
+                panic!("the reader did not get the terminal: {:?}", child.wait());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        terminal.write_all(b"\x03").unwrap();
+        // macOS may never report the end of a terminal whose session is gone.
+        let mut output = Vec::new();
+        let status = loop {
+            let mut bytes = [0; 4096];
+            while let Ok(count @ 1..) = terminal.read(&mut bytes) {
+                output.extend_from_slice(&bytes[..count]);
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("dots did not stop: {:?}", child.wait());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            status.code(),
+            Some(42),
+            "{on_interrupt}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(!fs::read_to_string(log).unwrap().contains(" push "));
+        history.empty_remote(&tip);
+    }
+}
+
+/// A published checkpoint that tracks TRACKED, and a later one on main that
+/// has no enrollment but holds plaintext at UNTRACKED.
+fn formerly_tracked(history: &History, tracked: &str, untracked: &str) -> (String, String) {
+    with_unscoped_config(history);
+    let saved = history.save();
+    history.configure(None, false);
+    let removed = history.save();
+    let manifest = ".mise-history/manifest.json";
+    let enrolled = String::from_utf8(history.object(&history.store, &saved, manifest)).unwrap();
+    assert!(enrolled.contains("\"config/fixture/payload\""));
+    let enrolled = enrolled.replace("\"config/fixture/payload\"", "\"config/app\"");
+    let enrolled = store_blob(history, enrolled.as_bytes());
+    let plain = history.tip(&history.store, &format!("{removed}:{manifest}"));
+    let payload = store_blob(history, PAYLOAD.as_bytes());
+    let index = history.world.base().join("formerly-tracked-index");
+    let git = || {
+        let mut cmd = history.git(&history.store);
+        cmd.env("GIT_INDEX_FILE", &index);
+        cmd
+    };
+    let commit = |manifest_id: &str, path: &str, parents: &[&str]| {
+        let input = history.world.base().join("index-info");
+        // Git does not normalize paths that it reads from its input.
+        fs::write(
+            &input,
+            format!("100644 {manifest_id}\t{manifest}\n100644 {payload}\t{path}\n"),
+        )
+        .unwrap();
+        ok(git().args(["read-tree", &removed]));
+        ok(git()
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::from(fs::File::open(&input).unwrap())));
+        let tree = text(ok(git().arg("write-tree")));
+        let mut commit = git();
+        commit.args(["commit-tree", &tree, "-m", "synthetic formerly tracked"]);
+        for parent in parents {
+            commit.args(["-p", parent]);
+        }
+        text(ok(&mut commit))
+    };
+    let published = commit(&enrolled, tracked, &[]);
+    let checkpoint = commit(&plain, untracked, &[&published]);
+    ok(git().args([
+        "push",
+        &history.origin,
+        &format!("{published}:{REMOTE_REF}"),
+    ]));
+    ok(git().args(["update-ref", "refs/heads/main", &checkpoint]));
+    (published, checkpoint)
+}
+
+// Git normalizes path arguments on macOS only.
+#[cfg(target_os = "macos")]
+#[test]
+fn new_other_spelling_of_a_tracked_config_path_refuses() {
+    let history = History::new();
+    let decomposed = "config/app/cafe\u{301}";
+    let (published, checkpoint) = formerly_tracked(&history, "config/app/caf\u{e9}", decomposed);
+    ok(history
+        .git(&history.store)
+        .args(["config", "core.precomposeUnicode", "true"]));
+    let (mut backup, log) = backup_with_batch(&history, "");
+    let refused = backup.output().unwrap();
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "cannot verify history path {decomposed:?} in checkpoint {checkpoint}"
+        )),
+        "{stderr}"
+    );
+    assert!(!fs::read_to_string(log).unwrap().contains(" push "));
+    assert_eq!(history.tip(&history.remote, REMOTE_REF), published);
+}
+
+#[test]
+fn new_audit_never_runs_two_git_commands_at_once() {
+    let history = History::new();
+    let path = "config/app/payload";
+    let (published, checkpoint) = formerly_tracked(&history, path, path);
+    let (mut backup, log) = backup_with_batch(&history, "");
+    let git = history.world.base().join("batch-git/git");
+    // Serialize every call, and give up on one that cannot get its turn.
+    let script = fs::read_to_string(&git).unwrap().replace(
+        "exec \"$FIXTURE_REAL_GIT\" \"$@\"",
+        "turn=0\nuntil mkdir \"$FIXTURE_GIT_LOG.lock\" 2>/dev/null; do\n\
+         turn=$((turn + 1)); [ $turn -lt 100 ] || exit 99; sleep 0.1\ndone\n\
+         \"$FIXTURE_REAL_GIT\" \"$@\"; status=$?\n\
+         rmdir \"$FIXTURE_GIT_LOG.lock\"; exit $status",
+    );
+    fs::write(&git, script).unwrap();
+    for (environment, diagnostic) in [
+        ("0", "plaintext or invalid encrypted payload at"),
+        // Git then refuses to look any path up.
+        ("1", "cannot verify history path"),
+    ] {
+        let refused = backup
+            .env("GIT_ICASE_PATHSPECS", environment)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert_eq!(refused.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!("{diagnostic} {path:?} in checkpoint {checkpoint}")),
+            "{stderr}"
+        );
+    }
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains(" rev-list --timestamp ") && !log.contains(" push "));
+    assert_eq!(history.tip(&history.remote, REMOTE_REF), published);
+}
+
+#[test]
+fn new_batch_that_stays_after_its_output_ends_refuses() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let tip = history.save();
+    let reader = history.world.base().join("batch-pid");
+    // The reader would outlive the deadline, but not hold the test up forever.
+    let (mut backup, log) = backup_with_batch(
+        &history,
+        "echo $$ > \"$FIXTURE_READY\"; exec 1>&-; exec sleep 60",
+    );
+    let start = Instant::now();
+    let refused = backup.env("FIXTURE_READY", &reader).output().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(55));
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("git stopped answering while dots read the saved history"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("separate MISE_STATE_DIR"), "{stderr}");
+    let reader = fs::read_to_string(reader).unwrap();
+    assert_eq!(
+        unsafe { libc::kill(reader.trim_end().parse().unwrap(), 0) },
+        -1
+    );
+    assert!(!fs::read_to_string(log).unwrap().contains(" push "));
+    history.empty_remote(&tip);
+}
+
+#[test]
+fn new_overridden_invalid_tree_depth_is_judged_by_git() {
+    let mut history = History::new();
+    history.configure(Some(true), true);
+    let tip = history.save();
+    ok(history
+        .git(&history.store)
+        .args(["config", "core.maxTreeDepth", "invalid"]));
+    history.environment = vec![
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "core.maxTreeDepth"),
+        ("GIT_CONFIG_VALUE_0", "2048"),
+    ];
+    let result = publication::preflight(
+        |args, access| history.probe(args, access),
+        |args| history.converse(args),
+        BRANCH,
+        &history.origin,
+        &tip,
+        false,
+    );
+    // Older versions of Git refuse the invalid value all the same.
+    let listed = history
+        .git(&history.store)
+        .args(["ls-tree", "-r", &tip])
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.is_ok(),
+        listed.status.success(),
+        "{:?}",
+        result.err()
+    );
 }

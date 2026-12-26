@@ -271,6 +271,26 @@ fn recovery_and_push_outcomes_are_visible_in_saved_receipts() {
 }
 
 #[test]
+fn metadata_escapes_text_and_paths_separately() {
+    let mut receipt = Receipt::new(None, "a\\b\tc\nd\u{202e}");
+    receipt.recovery_files = [&b"a\\b\tc\n\xe2\x80\xae"[..], b"a\\b\n\xe2\x80\xae\xff"]
+        .map(|path| OsString::from_vec(path.to_vec()).into())
+        .into();
+    let metadata = metadata(&receipt, View::Live { saved: true });
+    assert!(
+        metadata.ends_with(concat!(
+            r"a\b\tc\nd\u{202e}",
+            "\n",
+            r"Recovery copy at a\\b\tc\n\u{202e}",
+            "\n",
+            r"Recovery copy at a\\b\n\xe2\x80\xae\xff",
+            "\n"
+        )),
+        "{metadata}"
+    );
+}
+
+#[test]
 fn bounded_replay_prioritizes_escaped_recovery_locations() {
     let paths = |group| {
         (0..1500)

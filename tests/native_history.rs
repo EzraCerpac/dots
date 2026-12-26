@@ -158,6 +158,38 @@ exec "$FIXTURE_MISE" "$@"
             .unwrap()
     }
 
+    /// Leave a restore pending by failing its native pull before any write.
+    fn interrupt_pull(&self, remote: &Path) {
+        let wrapper = self.script(
+            "interrupt-pull",
+            r#"#!/bin/sh
+case " $* " in
+  *" bootstrap dotfiles pull "*) exit 93 ;;
+esac
+exec "$FIXTURE_MISE" "$@"
+"#,
+        );
+        let output = self
+            .dots(&["restore"], remote)
+            .env("DOTS_MISE_BIN", wrapper)
+            .env("FIXTURE_MISE", &self.mise)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", messages(&output));
+    }
+
+    fn checkpoint(&self, revision: &str) -> serde_json::Value {
+        let shown = ok(&mut self.mise(&[
+            "bootstrap",
+            "dotfiles",
+            "history",
+            "show",
+            &format!("commit:{revision}"),
+            "--json",
+        ]));
+        serde_json::from_slice(&shown.stdout).unwrap()
+    }
+
     fn enroll(&self, remote: &Path, identity: &Path, recipient: &str) -> Output {
         let mut command = self.dots(&[], remote);
         if self.archive_dots(remote) {
@@ -773,18 +805,7 @@ exit 97
     assert!(!fixture.world.home().join(".config/age/keys.txt").exists());
     let store = fixture.store();
     let head = fixture.tip(&store, "refs/heads/main");
-    let checkpoint: serde_json::Value = serde_json::from_slice(
-        &ok(&mut fixture.mise(&[
-            "bootstrap",
-            "dotfiles",
-            "history",
-            "show",
-            &format!("commit:{head}"),
-            "--json",
-        ]))
-        .stdout,
-    )
-    .unwrap();
+    let checkpoint = fixture.checkpoint(&head);
     let undo = checkpoint["operation"]["before"]
         .as_str()
         .expect("native undo checkpoint");
@@ -1237,18 +1258,7 @@ exec "$FIXTURE_MISE" "$@"
 
     let store = fixture.store();
     let head = fixture.tip(&store, "refs/heads/main");
-    let checkpoint: serde_json::Value = serde_json::from_slice(
-        &ok(&mut fixture.mise(&[
-            "bootstrap",
-            "dotfiles",
-            "history",
-            "show",
-            &format!("commit:{head}"),
-            "--json",
-        ]))
-        .stdout,
-    )
-    .unwrap();
+    let checkpoint = fixture.checkpoint(&head);
     let undo = checkpoint["operation"]["before"]
         .as_str()
         .expect("native undo checkpoint");
@@ -1645,18 +1655,7 @@ fn assert_fetching_retry(fixture: &Fixture, remote: &Path, established: bool) {
 
 fn assert_restore_undo(fixture: &Fixture, kind: &str, previous: &[u8]) {
     let head = fixture.tip(&fixture.store(), "HEAD");
-    let checkpoint: serde_json::Value = serde_json::from_slice(
-        &ok(&mut fixture.mise(&[
-            "bootstrap",
-            "dotfiles",
-            "history",
-            "show",
-            &format!("commit:{head}"),
-            "--json",
-        ]))
-        .stdout,
-    )
-    .unwrap();
+    let checkpoint = fixture.checkpoint(&head);
     assert_eq!(checkpoint["operation"]["kind"], kind, "{checkpoint}");
     assert_eq!(checkpoint["operation"]["status"], "completed");
     ok(fixture
@@ -1863,22 +1862,7 @@ fn new_restore_retries_after_interrupted_native_pull() {
     let fixture = Fixture::new();
     fixture.configure(&origin, &origin, &key, &recipients);
     fixture.write(DEFAULT, 0o644);
-    let wrapper = fixture.script(
-        "interrupt-mise",
-        r#"#!/bin/sh
-case " $* " in
-  *" bootstrap dotfiles pull "*) exit 93 ;;
-esac
-exec "$FIXTURE_MISE" "$@"
-"#,
-    );
-    let output = fixture
-        .dots(&["restore"], &remote)
-        .env("DOTS_MISE_BIN", wrapper)
-        .env("FIXTURE_MISE", &fixture.mise)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{}", messages(&output));
+    fixture.interrupt_pull(&remote);
     assert!(fixture.store().is_dir());
     assert!(fixture.store().join("dots-restore-pending").is_file());
     assert_eq!(fs::read(fixture.active()).unwrap(), DEFAULT);
@@ -1921,27 +1905,7 @@ fn new_established_interrupted_restore_explains_recovery_in_each_command() {
     ok(&mut fixture.dots(&["restore"], &remote));
     seed.seed(&remote, REMOTE_EDIT);
 
-    let wrapper = fixture.script(
-        "interrupt-established-pull",
-        r#"#!/bin/sh
-case " $* " in
-  *" bootstrap dotfiles pull "*) exit 93 ;;
-esac
-exec "$FIXTURE_MISE" "$@"
-"#,
-    );
-    let interrupted = fixture
-        .dots(&["restore"], &remote)
-        .env("DOTS_MISE_BIN", wrapper)
-        .env("FIXTURE_MISE", &fixture.mise)
-        .output()
-        .unwrap();
-    assert_eq!(
-        interrupted.status.code(),
-        Some(1),
-        "{}",
-        messages(&interrupted)
-    );
+    fixture.interrupt_pull(&remote);
     let marker = fixture.store().join("dots-restore-pending");
     let original = fs::read(&marker).unwrap();
     let journal: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -1992,27 +1956,7 @@ fn new_interrupted_pull_accepts_only_equivalent_rewrites() {
         let fixture = Fixture::new();
         fixture.configure(&origin, &origin, &key, std::slice::from_ref(&public));
         fixture.write(DEFAULT, 0o600);
-        let wrapper = fixture.script(
-            "interrupt-pull-before-write",
-            r#"#!/bin/sh
-case " $* " in
-  *" bootstrap dotfiles pull "*) exit 93 ;;
-esac
-exec "$FIXTURE_MISE" "$@"
-"#,
-        );
-        let interrupted = fixture
-            .dots(&["restore"], &remote)
-            .env("DOTS_MISE_BIN", wrapper)
-            .env("FIXTURE_MISE", &fixture.mise)
-            .output()
-            .unwrap();
-        assert_eq!(
-            interrupted.status.code(),
-            Some(1),
-            "{}",
-            messages(&interrupted)
-        );
+        fixture.interrupt_pull(&remote);
         let marker = fixture.store().join("dots-restore-pending");
         let mut journal: serde_json::Value =
             serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
@@ -2389,27 +2333,7 @@ fn new_pending_restore_rejects_a_different_configuration_store_or_seed() {
     let fixture = Fixture::new();
     fixture.configure(&url, &url, &key, &[public]);
     fixture.write(DEFAULT, 0o600);
-    let wrapper = fixture.script(
-        "interrupt-pull",
-        r#"#!/bin/sh
-case " $* " in
-  *" bootstrap dotfiles pull "*) exit 93 ;;
-esac
-exec "$FIXTURE_MISE" "$@"
-"#,
-    );
-    let interrupted = fixture
-        .dots(&["restore"], &remote)
-        .env("DOTS_MISE_BIN", wrapper)
-        .env("FIXTURE_MISE", &fixture.mise)
-        .output()
-        .unwrap();
-    assert_eq!(
-        interrupted.status.code(),
-        Some(1),
-        "{}",
-        messages(&interrupted)
-    );
+    fixture.interrupt_pull(&remote);
     let store = fixture.store();
     let pending = store.join("dots-restore-pending");
     let saved_marker = fs::read(&pending).unwrap();

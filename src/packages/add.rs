@@ -201,7 +201,7 @@ fn install(
 
     let tool = ToolRequest::parse(request)?;
     let previous = edit::entry(&edit.doc.document, TOOLS, &tool.key)?;
-    let declaration = tool.declaration(previous)?;
+    let declaration = tool.declaration(previous);
     let dir = tempfile::tempdir()
         .map_err(|error| Fail::new(1, format!("could not stage {}: {error}", tool.key)))?;
     let mut staged = DocumentMut::new();
@@ -422,8 +422,7 @@ impl NativeInstall<'_> {
 }
 
 fn package_value(doc: &DocumentMut, key: &str, version: Option<&str>) -> Result<Item, Fail> {
-    let previous = edit::entry(doc, PACKAGES, key)?;
-    if let Some(previous) = previous {
+    if let Some(previous) = edit::entry(doc, PACKAGES, key)? {
         return Ok(previous.clone());
     }
     if matches!(native::split(key)?.0, "brew" | "brew-cask" | "mas") {
@@ -431,7 +430,7 @@ fn package_value(doc: &DocumentMut, key: &str, version: Option<&str>) -> Result<
         opts.insert("os", Value::from("macos"));
         return Ok(value(opts));
     }
-    update_tool(previous, version.unwrap_or("latest"), &[])
+    Ok(value(version.unwrap_or("latest")))
 }
 
 fn package_document(
@@ -572,8 +571,47 @@ impl ToolRequest {
         })
     }
 
-    fn declaration(&self, previous: Option<&Item>) -> Result<Item, Fail> {
-        update_tool(previous, &self.version, &self.options)
+    fn declaration(&self, previous: Option<&Item>) -> Item {
+        let version = self.version.as_str();
+        let mut item = previous.cloned().unwrap_or_else(|| value(version));
+        if let Some(table) = item.as_table_like_mut() {
+            self.update(table);
+        } else if let Some(versions) = item.as_array_mut() {
+            if let Some(table) = versions
+                .iter_mut()
+                .filter_map(Value::as_inline_table_mut)
+                .find(|table| table.get("version").and_then(Value::as_str) == Some(version))
+            {
+                self.update(table);
+            } else {
+                let mut table = InlineTable::new();
+                self.update(&mut table);
+                versions.push(table);
+            }
+        } else if self.options.is_empty() {
+            item = value(version);
+        } else {
+            let mut table = InlineTable::new();
+            self.update(&mut table);
+            item = value(table);
+        }
+        item
+    }
+
+    fn update(&self, table: &mut dyn toml_edit::TableLike) {
+        let options = self.options.iter().cloned();
+        for (key, mut value) in
+            std::iter::once(("version".into(), Value::from(&self.version))).chain(options)
+        {
+            if let Some(old) = table.get(&key).and_then(Item::as_value) {
+                *value.decor_mut() = old.decor().clone();
+            }
+            if let Some(slot) = table.get_mut(&key) {
+                *slot = Item::Value(value);
+            } else {
+                table.insert(&key, Item::Value(value));
+            }
+        }
     }
 }
 
@@ -603,54 +641,6 @@ fn parse_option(option: &str, options: &mut Vec<(String, Value)>) -> Result<(), 
     Ok(())
 }
 
-fn update_tool(
-    previous: Option<&Item>,
-    version: &str,
-    options: &[(String, Value)],
-) -> Result<Item, Fail> {
-    fn update(table: &mut dyn toml_edit::TableLike, version: &str, options: &[(String, Value)]) {
-        let values = std::iter::once(("version", Value::from(version))).chain(
-            options
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.clone())),
-        );
-        for (key, mut value) in values {
-            if let Some(old) = table.get(key).and_then(Item::as_value) {
-                *value.decor_mut() = old.decor().clone();
-            }
-            if let Some(slot) = table.get_mut(key) {
-                *slot = Item::Value(value);
-            } else {
-                table.insert(key, Item::Value(value));
-            }
-        }
-    }
-
-    let mut item = previous.cloned().unwrap_or_else(|| value(version));
-    if let Some(table) = item.as_table_like_mut() {
-        update(table, version, options);
-    } else if let Some(versions) = item.as_array_mut() {
-        if let Some(table) = versions
-            .iter_mut()
-            .filter_map(Value::as_inline_table_mut)
-            .find(|table| table.get("version").and_then(Value::as_str) == Some(version))
-        {
-            update(table, version, options);
-        } else {
-            let mut table = InlineTable::new();
-            update(&mut table, version, options);
-            versions.push(table);
-        }
-    } else if options.is_empty() {
-        item = value(version);
-    } else {
-        let mut table = InlineTable::new();
-        update(&mut table, version, options);
-        item = value(table);
-    }
-    Ok(item)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,7 +654,7 @@ mod tests {
         assert_eq!(request.key, "npm:@scope/tool");
         assert_eq!(request.version, "4");
         let old: Value = r#"{ version = "3", keep = [1, 2], csv = "old" }"#.parse().unwrap();
-        let result = request.declaration(Some(&Item::Value(old))).unwrap();
+        let result = request.declaration(Some(&Item::Value(old)));
         let table = result.as_inline_table().unwrap();
         assert_eq!(table.get("version").and_then(Value::as_str), Some("4"));
         assert_eq!(table.get("csv").and_then(Value::as_str), Some("one,two"));
@@ -681,5 +671,38 @@ mod tests {
         let scoped = ToolRequest::parse("npm:@scope/tool").unwrap();
         assert_eq!(scoped.key, "npm:@scope/tool");
         assert_eq!(scoped.version, "latest");
+    }
+
+    #[test]
+    fn existing_declarations_keep_their_shape_and_comments() {
+        let doc: DocumentMut = r#"[tools]
+pin = "1"
+versions = ["1", { version = "2", os = "linux" }]
+
+[tools.table]
+version = "1" # pinned
+os = "macos"
+"#
+        .parse()
+        .unwrap();
+        for (request, expected) in [
+            ("new@3", r#""3""#),
+            ("new@3[os=linux]", r#"{ version = "3", os = "linux" }"#),
+            ("pin@3", r#""3""#),
+            ("pin@3[os=linux]", r#"{ version = "3", os = "linux" }"#),
+            (
+                "versions@2[os=macos]",
+                r#"["1", { version = "2", os = "macos" }]"#,
+            ),
+            (
+                "versions@3",
+                r#"["1", { version = "2", os = "linux" }, { version = "3" }]"#,
+            ),
+            ("table@2", "version = \"2\" # pinned\nos = \"macos\"\n"),
+        ] {
+            let tool = ToolRequest::parse(request).unwrap();
+            let declaration = tool.declaration(doc["tools"].get(&tool.key));
+            assert_eq!(declaration.to_string().trim_start(), expected, "{request}");
+        }
     }
 }

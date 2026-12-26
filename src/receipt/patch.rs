@@ -11,8 +11,9 @@ use nix::libc;
 use toml_edit::{DocumentMut, value};
 
 use super::child::{self, Budget};
-use super::{ChangeGroup, Receipt, Tools, path_label, terminal_control};
+use super::{ChangeGroup, Receipt, Tools, path_label};
 use crate::Env;
+use crate::ui::needs_terminal_escape;
 
 pub(super) const MAX_BYTES: usize = 1024 * 1024;
 const SCREEN_BUDGET: Duration = Duration::from_secs(3);
@@ -251,7 +252,7 @@ fn prepare(
         || encrypted_name(path)
         || !path
             .to_str()
-            .is_some_and(|name| !name.chars().any(terminal_control))
+            .is_some_and(|name| !name.chars().any(needs_terminal_escape))
     {
         return None;
     }
@@ -353,7 +354,7 @@ fn encrypted_name(path: &Path) -> bool {
 fn text(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
     text.chars()
-        .all(|c| c == '\n' || c == '\t' || !terminal_control(c))
+        .all(|c| c == '\n' || c == '\t' || !needs_terminal_escape(c))
         .then_some(text)
 }
 

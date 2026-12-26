@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::git::Git;
 use crate::{Ctx, Env, Flags, config::Root};
-use std::process::Command;
+use std::process::{Command, Output};
 
 const RECEIPT_CHILD: &str = "DOTS_P08_RECEIPT_TEST_CHILD";
 
@@ -62,6 +62,18 @@ fn isolated(world: &Path, program: impl AsRef<std::ffi::OsStr>) -> Command {
         cmd.env(key, world.join(path));
     }
     cmd
+}
+
+fn receipt_child(world: &Path, mode: &str) -> Output {
+    isolated(world, std::env::current_exe().unwrap())
+        .env(RECEIPT_CHILD, mode)
+        .args([
+            "--exact",
+            "sync::tests::receipt_save_failure_child",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap()
 }
 
 pub(super) fn git_fixture() -> (tempfile::TempDir, Ctx) {
@@ -146,15 +158,7 @@ fn failed_receipt_save_prints_once_and_does_not_change_sync_status() {
     )
     .unwrap();
     fixture_commit(&Git::new(&ctx, ctx.root.path()), "seed");
-    let output = isolated(&world, std::env::current_exe().unwrap())
-        .env(RECEIPT_CHILD, "1")
-        .args([
-            "--exact",
-            "sync::tests::receipt_save_failure_child",
-            "--nocapture",
-        ])
-        .output()
-        .unwrap();
+    let output = receipt_child(&world, "1");
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stdout}\n{stderr}");
@@ -213,18 +217,7 @@ fn embedded_local_only_sync_emits_once_and_can_be_replayed() {
     let (fixture, ctx) = git_fixture();
     let world = fixture.path().canonicalize().unwrap();
     fixture_commit(&Git::new(&ctx, ctx.root.path()), "seed");
-    let run_child = |mode| {
-        isolated(&world, std::env::current_exe().unwrap())
-            .env(RECEIPT_CHILD, mode)
-            .args([
-                "--exact",
-                "sync::tests::receipt_save_failure_child",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap()
-    };
-    let live = run_child("embedded");
+    let live = receipt_child(&world, "embedded");
     let output = String::from_utf8(live.stdout).unwrap();
     assert!(live.status.success(), "{output}");
     assert_eq!(
@@ -236,7 +229,7 @@ fn embedded_local_only_sync_emits_once_and_can_be_replayed() {
     );
     assert!(output.contains("local-only; add a remote"));
     assert!(live.stderr.is_empty());
-    let replay = run_child("replay");
+    let replay = receipt_child(&world, "replay");
     let output = String::from_utf8(replay.stdout).unwrap();
     assert!(replay.status.success(), "{output}");
     assert!(output.contains("Latest sync"));
@@ -285,10 +278,6 @@ fn cross_device_capture_still_shares_an_unrelated_edit_and_retries() {
 
 fn capture_failure_still_shares(fault: super::dotfiles::CaptureFailure) {
     use super::dotfiles::CAPTURE_FAILURE;
-    use crate::{
-        receipt::Display,
-        run::{Run, Sink},
-    };
 
     let (fixture, mut ctx) = git_fixture();
     let world = fixture.path().canonicalize().unwrap();
@@ -333,13 +322,8 @@ fn capture_failure_still_shares(fault: super::dotfiles::CaptureFailure) {
     .unwrap();
     fs::write(root.join("public.txt"), b"unrelated public change\n").unwrap();
 
-    let sync = || {
-        let run = Run::begin(&ctx, Sink::Unreported);
-        let stage = run.start("Sync");
-        super::run(&run, stage, super::load(&ctx), Display::Embedded)
-    };
     CAPTURE_FAILURE.set(Some(fault));
-    let first = sync();
+    let first = shared_mise_sync(&ctx);
     assert!(
         CAPTURE_FAILURE.take().is_none(),
         "capture was never attempted"
@@ -377,7 +361,7 @@ fn capture_failure_still_shares(fault: super::dotfiles::CaptureFailure) {
         b"tracked baseline\n"
     );
 
-    let retry = sync();
+    let retry = shared_mise_sync(&ctx);
     assert_eq!(retry.outcome, "pushed dev");
     assert_eq!(fs::read(root.join("source")).unwrap(), b"deployed edit\n");
     assert_eq!(fs::read(deployed).unwrap(), b"deployed edit\n");
@@ -674,7 +658,6 @@ fn ordinary_crlf_sources_deploy_as_checked_out() {
 
 #[test]
 fn native_copy_deployment_supplies_the_provisional_baseline() {
-    use crate::run::{Run, Sink};
     use std::os::unix::fs::PermissionsExt;
 
     let a = b"committed A\n";
@@ -692,21 +675,7 @@ fn native_copy_deployment_supplies_the_provisional_baseline() {
         fixture_commit(&git, "native copy baseline A");
 
         fs::write(&source, b).unwrap();
-        let native = Run::begin(&ctx, Sink::Unreported);
-        let command = super::validation::command(
-            &native,
-            git.root(),
-            ["bootstrap", "dotfiles", "apply", "--yes"],
-            false,
-        )
-        .unwrap();
-        let deployed = native.probe(command).unwrap();
-        assert!(
-            deployed.status.success(),
-            "native apply returned {}",
-            deployed.status
-        );
-        let _ = native.end(0);
+        native_dotfile_apply(&ctx);
         assert_eq!(fs::read(&target).unwrap(), b);
         assert_eq!(git.get(["show", "HEAD:source"]).unwrap(), a);
         let records = fixture.path().join("mise-state/dotfiles/targets");
@@ -1351,15 +1320,7 @@ fn sync_recovers_a_pending_configuration_before_classifying_origin() {
     fs::rename(&config, pending.join("old-0")).unwrap();
     assert!(!config.exists());
     let sync = || {
-        let child = isolated(&world, std::env::current_exe().unwrap())
-            .env(RECEIPT_CHILD, "1")
-            .args([
-                "--exact",
-                "sync::tests::receipt_save_failure_child",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
+        let child = receipt_child(&world, "1");
         assert!(child.status.success(), "{child:?}");
         String::from_utf8(child.stdout).unwrap()
     };
@@ -1418,15 +1379,7 @@ fn completed_and_resumed_checkout_name_the_final_backup_in_live_and_replay_recei
         }
 
         let run_child = |mode| {
-            let output = isolated(&world, std::env::current_exe().unwrap())
-                .env(RECEIPT_CHILD, mode)
-                .args([
-                    "--exact",
-                    "sync::tests::receipt_save_failure_child",
-                    "--nocapture",
-                ])
-                .output()
-                .unwrap();
+            let output = receipt_child(&world, mode);
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert!(
                 output.status.success(),
@@ -1512,15 +1465,7 @@ fn cutover_concurrent_staging_before_checkout_reports_not_saved() {
     git.get(["add", "staged"]).unwrap();
     let snapshot = super::checkout::index_snapshot(&dir).unwrap();
     for mode in ["1", "replay"] {
-        let child = isolated(&world, std::env::current_exe().unwrap())
-            .env(RECEIPT_CHILD, mode)
-            .args([
-                "--exact",
-                "sync::tests::receipt_save_failure_child",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
+        let child = receipt_child(&world, mode);
         assert!(child.status.success(), "{child:?}");
         let receipt = String::from_utf8(child.stdout).unwrap();
         assert!(receipt.contains("Not saved"), "{receipt}");
@@ -1598,15 +1543,7 @@ fn started_checkout_conflicts_report_both_revisions_and_preserve_recovery() {
         assert_eq!(git.id(["rev-parse", "HEAD"]).unwrap(), before);
 
         let cli = |mode| {
-            let child = isolated(&world, std::env::current_exe().unwrap())
-                .env(RECEIPT_CHILD, mode)
-                .args([
-                    "--exact",
-                    "sync::tests::receipt_save_failure_child",
-                    "--nocapture",
-                ])
-                .output()
-                .unwrap();
+            let child = receipt_child(&world, mode);
             assert!(child.status.success(), "{child:?}");
             String::from_utf8(child.stdout).unwrap()
         };

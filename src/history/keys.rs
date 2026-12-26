@@ -1,16 +1,15 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use nix::libc;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
 use crate::Fail;
 use crate::config::RepoSetting;
 
-use super::native::{Native, exists, expand};
+use super::native::{Native, exists, expand, read_native_file};
 use super::{blocked, invalid};
 
 pub(super) fn read_identity(
@@ -56,17 +55,8 @@ impl LocalSettings {
         let path = native.ctx.root.path().join("config.local.toml");
         let original = if exists(&path)? {
             let mut input = String::new();
-            use std::io::Read as _;
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-                .and_then(|mut file| {
-                    if !file.metadata()?.is_file() {
-                        return Err(std::io::Error::other("not a regular file"));
-                    }
-                    file.read_to_string(&mut input)
-                })
+            read_native_file(&path)
+                .and_then(|mut file| file.read_to_string(&mut input))
                 .map_err(|_| invalid("could not read a regular config.local.toml"))?;
             Some(input)
         } else {

@@ -8,7 +8,9 @@ use toml_edit::DocumentMut;
 
 use crate::process::Mise;
 use crate::run::{Run, StageId};
-use crate::targets::{Declaration, OwnedApp, Resolution, Scope, Section, Target, Targets};
+use crate::targets::{
+    Declaration, OwnedApp, OwnershipError, Resolution, Scope, Section, Target, Targets,
+};
 use crate::{Args, Ctx, Fail};
 
 use super::edit::{self, Edit, TOOLS, Written};
@@ -124,14 +126,7 @@ fn resolve(
                     .ownership_error()
                     .or_else(|| active.and_then(Targets::ownership_error))
             {
-                return Err(Fail::new(
-                    1,
-                    format!(
-                        "cannot verify managed app ownership at {}: {}",
-                        error.path.display(),
-                        error.detail
-                    ),
-                ));
+                return Err(unverified_ownership(error));
             }
             let mut message = format!("no declaration or managed app matches '{request}'");
             if let Some(name) = suggestion {
@@ -140,6 +135,17 @@ fn resolve(
             Err(Fail::new(1, message))
         }
     }
+}
+
+fn unverified_ownership(error: &OwnershipError) -> Fail {
+    Fail::new(
+        1,
+        format!(
+            "cannot verify managed app ownership at {}: {}",
+            error.path.display(),
+            error.detail
+        ),
+    )
 }
 
 struct Software {
@@ -205,14 +211,7 @@ impl Software {
                 .get(&target.id)
                 .and_then(|target| target.ownership_error.as_ref())
         }) {
-            return Err(Fail::new(
-                1,
-                format!(
-                    "cannot verify managed app ownership at {}: {}",
-                    error.path.display(),
-                    error.detail
-                ),
-            ));
+            return Err(unverified_ownership(error));
         }
         for app in &target.owned_apps {
             github::validate_owned_app(ctx, app)?;

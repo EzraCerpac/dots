@@ -1,5 +1,6 @@
 mod reports;
 pub(crate) use reports::needs_terminal_escape;
+pub(crate) use transcript::terminal_text;
 
 use std::io;
 

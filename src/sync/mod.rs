@@ -58,26 +58,29 @@ pub fn sync(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
         Display::Standalone
     };
     let receipt = run(&execution, stage, load(ctx), display);
-    for issue in &receipt.issues {
-        execution.issue(
-            stage,
-            run::Issue::new(&issue.diagnostic, &issue.next_action),
-        );
-    }
-    if let Some((before, after)) = &receipt.adopted_revision {
-        execution.change(
-            stage,
+    let outcome = record(&execution, stage, receipt);
+    execution.finish(stage, outcome);
+    let strict = args.get_flag("strict");
+    let status = u8::from(strict && outcome != Outcome::Completed);
+    Ok(execution.end_with_cancel_status(status, Some(if strict { 130 } else { 0 })))
+}
+
+/// Copy the receipt's revision change and issues to its run stage.
+pub(crate) fn record(run: &Run<'_>, id: StageId, receipt: Receipt) -> Outcome {
+    if let Some((before, after)) = receipt.adopted_revision {
+        run.change(
+            id,
             run::Change {
                 item: "configuration revision".into(),
-                before: before.clone(),
-                after: after.clone(),
+                before,
+                after,
             },
         );
     }
-    execution.finish(stage, receipt.stage_outcome);
-    let strict = args.get_flag("strict");
-    let status = u8::from(strict && receipt.stage_outcome != Outcome::Completed);
-    Ok(execution.end_with_cancel_status(status, Some(if strict { 130 } else { 0 })))
+    for issue in receipt.issues {
+        run.issue(id, run::Issue::new(issue.diagnostic, issue.next_action));
+    }
+    receipt.stage_outcome
 }
 
 fn shape(git: &Git<'_>) -> Result<CheckoutShape, Fail> {
@@ -279,7 +282,7 @@ fn remote_add_command(receipt: &Receipt) -> String {
         .checkout
         .as_deref()
         .and_then(Path::to_str)
-        .filter(|root| !root.chars().any(receipt::terminal_control))
+        .filter(|root| !root.chars().any(crate::ui::needs_terminal_escape))
         .map_or_else(
             || "\"$(dots root)\"".into(),
             |root| format!("'{}'", root.replace('\'', "'\\''")),

@@ -147,27 +147,21 @@ impl Client {
                 "release archive exceeds the 512 MiB inspection limit",
             ));
         }
-        let (url, accept) = if self.token.is_some() {
+        let url = if self.token.is_some() {
             if asset.id == 0 {
                 return Err(failure("release asset lacks a valid GitHub asset ID"));
             }
-            (
-                format!(
-                    "https://api.github.com/repos/{repo}/releases/assets/{}",
-                    asset.id
-                ),
-                "application/octet-stream",
+            format!(
+                "https://api.github.com/repos/{repo}/releases/assets/{}",
+                asset.id
             )
         } else {
-            (
-                asset.browser_download_url.clone(),
-                "application/octet-stream",
-            )
+            asset.browser_download_url.clone()
         };
 
         // Downloads can redirect to signed storage URLs. ureq removes Authorization.
         let response = self
-            .request(&url, accept)
+            .request(&url, "application/octet-stream")
             .config()
             .max_redirects(MAX_REDIRECTS)
             .build()

@@ -217,10 +217,15 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
         resolved: Option<&Status>,
         mas: Option<&Tool>,
     ) -> Result<Option<(Manager, bool)>, Issue> {
-        let unresolved = self.scope.has_bare() && resolved.is_none();
         // A narrow inspection can force bare declarations onto this manager.
         // Native apply retains the original preference and needs real work here.
-        if unresolved && self.scope.declared_names(name).next().is_none() {
+        let has_work = match resolved {
+            Some(resolved) => resolved
+                .get(name)
+                .is_some_and(|manager| !manager.packages.is_empty()),
+            None => self.scope.declared_names(name).next().is_some(),
+        };
+        if !has_work {
             return Ok(None);
         }
         let status = scoped_status(self.run, self.mise, &self.scope, name, mas)?;

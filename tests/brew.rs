@@ -26,6 +26,7 @@ case "$1" in
     --cellar) printf '%s/Cellar\n' "$FIXTURE" ;;
     --caskroom) printf '%s/Caskroom\n' "$FIXTURE" ;;
     list)
+        [ ! -f "$FIXTURE/broken" ] || exit 70
         if [ "$2" = --versions ]; then
             shift
             versions=1
@@ -452,6 +453,50 @@ fn new_brew_update_formula() {
         fixture.read("changes"),
         format!("brew-formula:{TOKEN}\tnot installed\t1\nbrew-formula:{TOKEN}\t1\t2\n")
     );
+}
+
+#[test]
+fn new_brew_update_untapped_formula() {
+    let fixture = Fixture::new();
+    let update = ["update-formula", "widget", "--install-only"];
+    if skipped(&fixture, &update, "widget") {
+        return;
+    }
+    let versions = "list --versions --formula widget\n";
+
+    status(&fixture.run(&update), 0);
+    assert_eq!(
+        fixture.read("calls"),
+        format!("{versions}install --formula widget\n{versions}")
+    );
+    assert_eq!(
+        fixture.read("changes"),
+        "brew-formula:widget\tnot installed\t1\n"
+    );
+
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 0);
+    assert_eq!(stdout(&output), "Already installed: widget\n");
+    assert_eq!(fixture.read("calls"), versions);
+
+    // A version Homebrew cannot name still needs `brew list` to answer.
+    fixture.write("version", "");
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 0);
+    assert_eq!(stdout(&output), "Already installed: widget\n");
+    assert_eq!(
+        fixture.read("calls"),
+        format!("{versions}list --formula widget\n")
+    );
+
+    fixture.write("broken", "");
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 1);
+    assert!(stderr(&output).contains("Homebrew could not inspect widget"));
+    assert!(!fixture.read("calls").contains("install "));
 }
 
 #[test]

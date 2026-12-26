@@ -44,8 +44,8 @@ These are test needs only: what the `dots` executable needs at run time is liste
 
 Run everything with `cargo test --locked -- --test-threads 1`, or one suite with `cargo test --locked --test SUITE`, through `mise exec` as above.
 `dots test` is something else: it runs a configuration's own `tests/run`, not these suites.
-The library tests have terminal and signal fixtures that must not overlap, so the full local run is serial.
-CI serializes only the library tests, and runs the binaries, integration suites and doctests separately.
+The library's `supervisor::` tests have terminal and signal fixtures that must not overlap, so the full local run is serial.
+CI runs only those one at a time, then the other library tests, the binaries, the integration suites and the doctests.
 
 ```sh
 mise exec -- cargo test --locked -- --test-threads 1
@@ -58,7 +58,7 @@ On DriehuisNAS, run each test command through `mise run nas:build --`.
 
 In CI, a pull request into `main` that changes code runs the Linux tests and one ARM macOS test job, and skips packaging.
 A pull request that touches `packaging/**`, `.github/workflows/**`, `.github/scripts/**`, `.github/actions/**`, `Cargo.toml` or `Cargo.lock`, and every code push to `main` and every tag, takes the full route instead.
-The full route adds sharded ARM and Intel macOS tests, all four package jobs and real install checks.
+The full route adds the Intel macOS tests, all four package jobs and real install checks.
 
 Name a case `unchanged_` when v0.4.0 passes it too,
 and `new_` when it covers behaviour that v0.4.0 lacks.

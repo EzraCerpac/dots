@@ -130,13 +130,13 @@ Dir.mktmpdir do |dir|
     ["ordinary PR", true, false, "CI", 9],
     ["Markdown PR", false, false, "CI", 2],
     ["Markdown main push", false, true, "CI", 2],
-    ["full CI", true, true, "CI", 23],
-    ["reusable Release", true, true, "Release", 23]
+    ["full CI", true, true, "CI", 19],
+    ["reusable Release", true, true, "Release", 19]
   ].each do |label, code, full, workflow, count|
     matrix = full ? full_matrix : short_matrix
     selected = %w[changes secrets]
     selected += %w[lint native distros] if code
-    selected += %w[mac-build mac-tests package assets install] if code && full
+    selected += %w[package assets install] if code && full
     needs = aggregate.fetch("needs").to_h { |id| [id, { "result" => selected.include?(id) ? "success" : "skipped" }] }
     needs.fetch("changes")["outputs"] = { "code" => code.to_s, "full" => full.to_s, "matrix" => JSON.generate(matrix) }
     prefix = workflow == "Release" ? "test / " : ""
@@ -171,14 +171,14 @@ Dir.mktmpdir do |dir|
 
     check.call("unexpected job", rows + [rows.first.merge("name" => prefix + "Unlisted job")], "Unexpected job: Unlisted job")
 
-    failed_test = prefix + "Rust tests (aarch64-apple-darwin shard 1/2)"
+    failed_test = prefix + "Rust tests (aarch64-apple-darwin)"
     failed_rows = rows.map { |row| row["name"] == failed_test ? row.merge("conclusion" => "failure") : row }
     check.call("failed test with successful packaging and installs", failed_rows,
-               "Required job did not complete successfully on a runner: Rust tests (aarch64-apple-darwin shard 1/2)")
-    needs.fetch("mac-tests")["result"] = "failure"
+               "Required job did not complete successfully on a runner: Rust tests (aarch64-apple-darwin)")
+    needs.fetch("native")["result"] = "failure"
     check.call("failed test group with successful packaging and installs", failed_rows,
-               "mac-tests group: expected success, got failure")
-    needs.fetch("mac-tests")["result"] = "success"
+               "native group: expected success, got failure")
+    needs.fetch("native")["result"] = "success"
 
     leg = prefix + "Package (linux-arm64)"
     without_leg = rows.reject { |row| row["name"] == leg }

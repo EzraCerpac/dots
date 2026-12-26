@@ -12,8 +12,6 @@ def group($id; $selected; $names; $placeholder):
     group("lint"; $code; ["Rust lint"]; null),
     group("native"; $code; [$matrix.native.include[] | "Rust tests (\(.target))"]; "Rust tests (${{ matrix.target }})"),
     group("distros"; $code; ["Fedora", "Arch", "Alpine"] | map("Rust tests (\(.))"); "Rust tests (${{ matrix.distro }})"),
-    group("mac-build"; $extended; [$matrix.mac.include[] | "Build Cargo tests (\(.target))"]; "Build Cargo tests (${{ matrix.target }})"),
-    group("mac-tests"; $extended; [$matrix.shards.include[] | "Rust tests (\(.target) shard \(.shard)/2)"]; "Rust tests (${{ matrix.target }} shard ${{ matrix.shard }}/2)"),
     group("package"; $extended; [$matrix.packages.include[] | "Package (\(.platform))"]; "Package (${{ matrix.platform }})"),
     group("assets"; $extended; ["Assemble release assets"]; null),
     group("install"; $extended; [$matrix.packages.include[] | "Test installs (\(.platform))"]; "Test installs (${{ matrix.platform }})")

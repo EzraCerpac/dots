@@ -104,59 +104,6 @@ jobs:
         if: matrix.platform == 'linux-amd64' && needs.changes.outputs.full == 'false'
         run: bash .github/scripts/run-first-run "target/$TARGET/debug/dots"
 
-  mac-build:
-    name: Build Cargo tests (${{ matrix.target }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.matrix).mac }}
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-toolchain
-        with:
-          target: ${{ matrix.target }}
-      - run: bash .github/scripts/archive-cargo-tests "$TARGET"
-      - run: .mise/rust-cargo test --locked --target "$TARGET" --doc
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cargo-tests-${{ matrix.target }}
-          path: ${{ runner.temp }}/dots-cargo-tests
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 2
-
-  mac-tests:
-    name: Rust tests (${{ matrix.target }} shard ${{ matrix.shard }}/2)
-    needs: [changes, mac-build]
-    if: >-
-      ${{ !cancelled() && needs.changes.result == 'success'
-          && needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
-          && needs.mac-build.result == 'success' }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.matrix).shards }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/scenario-tools
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cargo-tests-${{ matrix.target }}
-          path: ${{ runner.temp }}/dots-cargo-tests
-      - env:
-          SHARD: ${{ matrix.shard }}
-        run: bash .github/scripts/run-cargo-test-archive "$SHARD"
-
   distros:
     name: Rust tests (${{ matrix.distro }})
     needs: changes
@@ -289,7 +236,7 @@ jobs:
   ci:
     name: ci
     if: always()
-    needs: [changes, lint, native, mac-build, mac-tests, distros, secrets, package, assets, install]
+    needs: [changes, lint, native, distros, secrets, package, assets, install]
     permissions:
       actions: read
       contents: read

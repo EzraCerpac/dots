@@ -1,0 +1,89 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = --version ]; then
+    printf '2026.11.18\n'
+    exit 0
+fi
+if [ "${1:-}" = -C ]; then
+    config=$2
+    shift 2
+else
+    config=${DOTS_ROOT:?}
+fi
+if [ "${1:-}" = -E ]; then shift 2; fi
+case "${1:-} ${2:-} ${3:-}" in
+  'config get --file')
+    case "$5" in
+      'dotfiles."~/.fixture-history"')
+        exec grep '^"~/.fixture-history" = ' "$4" ;;
+      'dotfiles."~/.fixture-history".encrypt')
+        exec sed -nE '/^"~\/.fixture-history" = /s/.*encrypt = (true|false).*/\1/p' "$4" ;;
+    esac
+    name=${5#vars.}
+    value=$(sed -n 's/^'"$name"' = "\(.*\)"$/\1/p' "$4")
+    [ -n "$value" ] && printf '%s\n' "$value"
+    ;;
+  'ls --json '|'ls --current --json')
+    printf '{}\n'
+    ;;
+  'bootstrap packages status'|'bootstrap status --json')
+    printf '{}\n'
+    ;;
+  'config ls --json')
+    if [ -n "${FIXTURE_VALIDATE:-}" ] && [ "$config" != "$FIXTURE_LIVE_ROOT" ]; then
+        if [ -n "${FIXTURE_VALIDATION_PARENT:-}" ]; then
+            printf '%s\n' "$PPID" > "$FIXTURE_VALIDATION_PARENT"
+        fi
+        "$FIXTURE_VALIDATE"
+    fi
+    if [ "$config" != "${FIXTURE_LIVE_ROOT:-}" ] && grep -q 'INVALID' "$config/config.toml"; then
+        printf 'invalid config.toml\n' >&2
+        exit 1
+    fi
+    jq -n --arg path "$config/config.toml" '[{path: $path}]'
+    ;;
+  'bootstrap dotfiles paths')
+    if [ -n "${FIXTURE_DOTFILE_PATHS:-}" ]; then
+        printf '%s\n' "$FIXTURE_DOTFILE_PATHS"
+    else
+        printf '{"entries": [], "invalid": []}\n'
+    fi
+    ;;
+  'bootstrap dotfiles --local')
+    [ "${4:-} ${5:-}" = 'paths --json' ]
+    printf '{"entries": [], "invalid": []}\n'
+    ;;
+  'bootstrap dotfiles status')
+    printf '{"files": [], "edits": []}\n'
+    ;;
+  'bootstrap dotfiles save')
+    if [ -n "${FIXTURE_SAVE_ATTEMPTED:-}" ]; then touch "$FIXTURE_SAVE_ATTEMPTED"; fi
+    if [ -n "${FIXTURE_SAVE_OUTPUT:-}" ]; then "$FIXTURE_SAVE_OUTPUT"; fi
+    if [ -n "${FIXTURE_SAVE_FAILURE:-}" ]; then printf '%s\n' "$FIXTURE_SAVE_FAILURE" >&2; exit 1; fi
+    if [ -n "${FIXTURE_SAVED:-}" ]; then touch "$FIXTURE_SAVED"; fi
+    ;;
+  'bootstrap dotfiles apply')
+    case " $* " in
+      *' --dry-run '*)
+        for file in "$config"/config.local.toml "$config"/config.host-*.toml; do
+            [ -f "$file" ] || continue
+            source=$(sed -n 's/^source = "\(.*\)"$/\1/p' "$file")
+            if [ -n "$source" ] && [ ! -e "$config/$source" ]; then
+                printf 'sources do not exist: %s\n' "$source" >&2
+                exit 1
+            fi
+        done
+        ;;
+      *)
+        if [ -n "${FIXTURE_APPLY_FAILURE:-}" ]; then printf '%s\n' "$FIXTURE_APPLY_FAILURE" >&2; exit 1; fi
+        ;;
+    esac
+    ;;
+  'exec -- '*)
+    shift 2
+    exec "$@"
+    ;;
+  'which '*)
+    exit 1
+    ;;
+esac

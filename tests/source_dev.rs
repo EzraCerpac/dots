@@ -49,8 +49,29 @@ fn chmod(path: &Path, mode: u32) {
 }
 
 fn script(path: &Path, body: &str) {
+    unlink(path);
     put(path, format!("#!/bin/sh\nset -eu\n{body}\n"));
     chmod(path, 0o700);
+}
+
+/// Links a stub that tests share. macOS scans each new executable file on its
+/// first launch, one at a time, so a fresh copy per test costs about 0.4 s.
+fn stub(path: &Path, name: &str) {
+    unlink(path);
+    symlink(stub_path(name), path).unwrap();
+}
+
+fn stub_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/source_dev")
+        .join(name)
+}
+
+// Writing through a link would change the shared stub.
+fn unlink(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+    }
 }
 
 fn sh(path: &Path) -> String {
@@ -319,9 +340,9 @@ impl Repo {
             );
             fixture.git(&fixture.b, &["remote", "set-url", "origin", remote]);
         }
-        script(&fixture.mise, MISE_FIXTURE);
+        stub(&fixture.mise, "mise");
         symlink(&fixture.mise, fixture.tools.join("mise")).unwrap();
-        script(&fixture.tools.join("gitleaks"), GITLEAKS_FIXTURE);
+        stub(&fixture.tools.join("gitleaks"), "gitleaks");
         fixture
     }
 
@@ -501,108 +522,6 @@ fn dots_zero(command: &mut FixtureCommand<'_>) -> String {
         String::from_utf8_lossy(&output.stderr)
     )
 }
-
-const MISE_FIXTURE: &str = r#"
-if [ "${1:-}" = --version ]; then
-    printf '2026.11.18\n'
-    exit 0
-fi
-if [ "${1:-}" = -C ]; then
-    config=$2
-    shift 2
-else
-    config=${DOTS_ROOT:?}
-fi
-if [ "${1:-}" = -E ]; then shift 2; fi
-case "${1:-} ${2:-} ${3:-}" in
-  'config get --file')
-    case "$5" in
-      'dotfiles."~/.fixture-history"')
-        exec grep '^"~/.fixture-history" = ' "$4" ;;
-      'dotfiles."~/.fixture-history".encrypt')
-        exec sed -nE '/^"~\/.fixture-history" = /s/.*encrypt = (true|false).*/\1/p' "$4" ;;
-    esac
-    name=${5#vars.}
-    value=$(sed -n 's/^'"$name"' = "\(.*\)"$/\1/p' "$4")
-    [ -n "$value" ] && printf '%s\n' "$value"
-    ;;
-  'ls --json '|'ls --current --json')
-    printf '{}\n'
-    ;;
-  'bootstrap packages status'|'bootstrap status --json')
-    printf '{}\n'
-    ;;
-  'config ls --json')
-    if [ -n "${FIXTURE_VALIDATE:-}" ] && [ "$config" != "$FIXTURE_LIVE_ROOT" ]; then
-        if [ -n "${FIXTURE_VALIDATION_PARENT:-}" ]; then
-            printf '%s\n' "$PPID" > "$FIXTURE_VALIDATION_PARENT"
-        fi
-        "$FIXTURE_VALIDATE"
-    fi
-    if [ "$config" != "${FIXTURE_LIVE_ROOT:-}" ] && grep -q 'INVALID' "$config/config.toml"; then
-        printf 'invalid config.toml\n' >&2
-        exit 1
-    fi
-    jq -n --arg path "$config/config.toml" '[{path: $path}]'
-    ;;
-  'bootstrap dotfiles paths')
-    if [ -n "${FIXTURE_DOTFILE_PATHS:-}" ]; then
-        printf '%s\n' "$FIXTURE_DOTFILE_PATHS"
-    else
-        printf '{"entries": [], "invalid": []}\n'
-    fi
-    ;;
-  'bootstrap dotfiles --local')
-    [ "${4:-} ${5:-}" = 'paths --json' ]
-    printf '{"entries": [], "invalid": []}\n'
-    ;;
-  'bootstrap dotfiles status')
-    printf '{"files": [], "edits": []}\n'
-    ;;
-  'bootstrap dotfiles save')
-    if [ -n "${FIXTURE_SAVE_ATTEMPTED:-}" ]; then touch "$FIXTURE_SAVE_ATTEMPTED"; fi
-    if [ -n "${FIXTURE_SAVE_OUTPUT:-}" ]; then "$FIXTURE_SAVE_OUTPUT"; fi
-    if [ -n "${FIXTURE_SAVE_FAILURE:-}" ]; then printf '%s\n' "$FIXTURE_SAVE_FAILURE" >&2; exit 1; fi
-    if [ -n "${FIXTURE_SAVED:-}" ]; then touch "$FIXTURE_SAVED"; fi
-    ;;
-  'bootstrap dotfiles apply')
-    case " $* " in
-      *' --dry-run '*)
-        for file in "$config"/config.local.toml "$config"/config.host-*.toml; do
-            [ -f "$file" ] || continue
-            source=$(sed -n 's/^source = "\(.*\)"$/\1/p' "$file")
-            if [ -n "$source" ] && [ ! -e "$config/$source" ]; then
-                printf 'sources do not exist: %s\n' "$source" >&2
-                exit 1
-            fi
-        done
-        ;;
-      *)
-        if [ -n "${FIXTURE_APPLY_FAILURE:-}" ]; then printf '%s\n' "$FIXTURE_APPLY_FAILURE" >&2; exit 1; fi
-        ;;
-    esac
-    ;;
-  'exec -- '*)
-    shift 2
-    exec "$@"
-    ;;
-  'which '*)
-    exit 1
-    ;;
-esac
-"#;
-
-const GITLEAKS_FIXTURE: &str = r#"
-report=''
-while [ "$#" -gt 1 ]; do
-  case "$1" in
-    --report-path) report=$2; shift ;;
-    --report-path=*) report=${1#*=} ;;
-  esac
-  shift
-done
-if [ -n "$report" ]; then printf '[]\n' > "$report"; fi
-"#;
 
 macro_rules! sync_case {
     (active $name:ident, $body:expr) => {
@@ -1603,7 +1522,7 @@ sync_case!(active unchanged_no_working_scanner_shares_nothing, || {
     assert_eq!(f.tip(&f.a), before);
     assert_eq!(read(&f.a.join("text")), "edited\n");
     assert_eq!(f.git(&f.a, &["status", "--porcelain"]), "M text");
-    script(&f.tools.join("gitleaks"), GITLEAKS_FIXTURE);
+    stub(&f.tools.join("gitleaks"), "gitleaks");
     has_pushed(&f.sync(&f.a));
     assert_eq!(f.blob("dev", "text"), "edited");
 });
@@ -3658,7 +3577,8 @@ case "$1" in
   *) exit 88 ;;
 esac
 if {compare_bytes} {expected} {observed}; then cp {observed} {scanned}; fi
-{GITLEAKS_FIXTURE}"#,
+exec {gitleaks} "$@""#,
+                gitleaks = sh(&stub_path("gitleaks")),
                 world = sh(&f.scratch),
                 reader = sh(&reader),
                 expected = sh(&expected),
@@ -3680,7 +3600,7 @@ if {compare_bytes} {expected} {observed}; then cp {observed} {scanned}; fi
         assert_eq!(fs::read(&scanned).unwrap(), b"generated by pre-hook\n");
         assert_eq!(pushed.stdout, b"generated by pre-hook\n");
         fs::remove_file(f.git_dir(&f.a).join("hooks/pre-push")).unwrap();
-        script(&f.tools.join("gitleaks"), GITLEAKS_FIXTURE);
+        stub(&f.tools.join("gitleaks"), "gitleaks");
         let after = fs::metadata(&target).unwrap();
         assert_eq!(before.ino(), after.ino());
         assert_eq!(before.modified().unwrap(), after.modified().unwrap());
@@ -4709,7 +4629,7 @@ sync_case!(
         assert_eq!(f.remote(), before);
         assert_eq!(f.tip(&f.a), before);
         assert_eq!(read(&f.a.join("local")), "never publish without scanning\n");
-        script(&f.tools.join("gitleaks"), GITLEAKS_FIXTURE);
+        stub(&f.tools.join("gitleaks"), "gitleaks");
         let recovery = dots_zero(&mut command);
         assert_ne!(f.remote(), before, "{recovery}");
         assert_eq!(f.blob("dev", "local"), "never publish without scanning");
@@ -4724,7 +4644,8 @@ fn new_missing_configured_scanner_suggests_up_but_broken_scanner_does_not() {
     script(
         &f.mise,
         &format!(
-            "if [ \"$*\" = 'tool --json gitleaks' ]; then\n  printf '%s\\n' '{{\"config_source\":{{}}}}'\n  exit 0\nfi\n{MISE_FIXTURE}"
+            "if [ \"$*\" = 'tool --json gitleaks' ]; then\n  printf '%s\\n' '{{\"config_source\":{{}}}}'\n  exit 0\nfi\nexec {} \"$@\"",
+            sh(&stub_path("mise")),
         ),
     );
     f.write(

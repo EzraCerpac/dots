@@ -81,16 +81,22 @@ pub(super) fn git_fixture() -> (tempfile::TempDir, Ctx) {
 }
 
 fn require_shared_sync_tools(world: &Path) {
-    for (tool, version_arg) in [("mise", "--version"), ("gitleaks", "version")] {
-        let output = isolated(world, tool)
-            .arg(version_arg)
-            .output()
-            .unwrap_or_else(|error| panic!("shared sync fixture requires real {tool}: {error}"));
-        assert!(
-            output.status.success(),
-            "{tool} admission failed: {output:?}"
-        );
-    }
+    // Starting gitleaks takes about 0.3 s, so check the tools once per test process.
+    static CHECKED: std::sync::Once = std::sync::Once::new();
+    CHECKED.call_once(|| {
+        for (tool, version_arg) in [("mise", "--version"), ("gitleaks", "version")] {
+            let output = isolated(world, tool)
+                .arg(version_arg)
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("shared sync fixture requires real {tool}: {error}")
+                });
+            assert!(
+                output.status.success(),
+                "{tool} admission failed: {output:?}"
+            );
+        }
+    });
 }
 
 fn git_fixture_with_format(format: &str) -> (tempfile::TempDir, Ctx) {

@@ -908,6 +908,12 @@ sync_case!(active unchanged_public_edit_push_excludes_private_files, || {
     has(&f.sync(&f.a), "pushed");
     assert_eq!(f.remote(), f.tip(&f.a));
     assert_eq!(f.blob("dev", "new"), "ordinary public edit");
+    if !f.oracle {
+        let literal = format!("file://{}", f.origin.display());
+        assert_eq!(f.git(&f.a, &["config", "remote.origin.url"]), literal);
+        let setting = format!("dots_source_repo = {literal:?}\n");
+        has(&read(&f.a.join("config.toml")), &setting);
+    }
     for private in [
         "config.local.toml",
         ".setup-state",
@@ -4698,27 +4704,6 @@ sync_case!(
             ""
         );
         assert_eq!(read(&f.a.join("public")), "keep this local\n");
-    }
-);
-
-sync_case!(
-    active new_matching_explicit_file_url_syncs_through_local_origin,
-    || {
-        let f = Repo::new();
-        let remote = format!("file://{}", f.origin.display());
-        f.write(
-            &f.a,
-            "config.toml",
-            format!("[vars]\ndots_profiles = \"laptop selected\"\ndots_source_repo = {remote:?}\n"),
-        );
-        f.git(&f.a, &["remote", "set-url", "origin", &remote]);
-        f.write(&f.a, "public", "share through a literal local origin\n");
-        f.sync(&f.a);
-        assert_eq!(f.remote(), f.tip(&f.a));
-        assert_eq!(
-            f.blob("dev", "public"),
-            "share through a literal local origin"
-        );
     }
 );
 

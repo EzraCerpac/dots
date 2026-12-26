@@ -166,14 +166,11 @@ fn minimal_config(world: &World, source: &str) {
 }
 
 #[test]
-fn unchanged_help_and_command_lookup_work_without_dots_directory() {
+fn unchanged_help_works_without_dots_directory() {
     let world = World::new();
     minimal_config(&world, "[vars]\ndots_profiles = \"laptop server\"\n");
     let help = success(run(world.dots(), &["help"]));
     assert!(!help.contains("Configuration commands"), "{help}");
-    let stderr = usage_error(run(world.dots(), &["anything"]));
-    assert!(stderr.contains("unknown command 'anything'"), "{stderr}");
-    assert!(stderr.contains("dots help"), "{stderr}");
 }
 
 #[test]

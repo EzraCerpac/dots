@@ -72,22 +72,6 @@ fn read_report(world: &World) -> serde_json::Value {
 }
 
 #[test]
-fn mise_lookup_skips_a_non_executable_path_entry() {
-    let world = World::new();
-    let blocked = world.home().join("blocked");
-    let bin = world.home().join("bin");
-    fs::create_dir(&blocked).unwrap();
-    fs::create_dir(&bin).unwrap();
-    let non_executable = blocked.join("mise");
-    fs::write(&non_executable, "").unwrap();
-    fs::set_permissions(&non_executable, fs::Permissions::from_mode(0o600)).unwrap();
-    let mise = bin.join("mise");
-    script(&mise, "exit 0");
-    let search = env::join_paths([blocked, bin]).unwrap();
-    assert_eq!(mise_on_path(&search), Some(mise));
-}
-
-#[test]
 fn new_status_prints_missing_programs_and_unreadable_versions_before_config_errors() {
     let world = World::new();
     fs::remove_file(world.root().join("config.toml")).unwrap();

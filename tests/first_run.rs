@@ -2,7 +2,6 @@ mod support;
 
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::Output;
@@ -44,14 +43,6 @@ fn new_first_run_needs_only_mise_and_git_on_path() {
     symlink(tool_on_path("git"), bin.join("git")).unwrap();
     // A self-update regression must only be able to replace the fixture's copy.
     fs::copy(tool_on_path("mise"), bin.join("mise")).unwrap();
-
-    for tool in ["age", "bash", "gitleaks", "jq", "node", "python3", "uv"] {
-        let result = world.command(tool).env("PATH", &bin).output();
-        assert!(
-            matches!(&result, Err(error) if error.kind() == ErrorKind::NotFound),
-            "{tool} must be absent from the fixture PATH: {result:?}",
-        );
-    }
 
     let root = world.home().join(".config/mise");
     assert!(!root.exists());

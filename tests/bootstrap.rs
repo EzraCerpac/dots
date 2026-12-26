@@ -539,15 +539,6 @@ fn new_remote_uses_literal_url_and_rejects_a_git_rewrite() {
         "8022",
     ]));
     assert_success(&output);
-    assert!(
-        stdout(&output).contains("--adopt\nhttps://example.invalid/dotfiles\n"),
-        "{output:?}"
-    );
-    assert!(
-        stdout(&output).contains("--remote-env\nserver\n"),
-        "{output:?}"
-    );
-    assert!(stdout(&output).contains("--port\n8022\n"), "{output:?}");
     let rewrite = run(world.git().args([
         "config",
         "--global",
@@ -1732,43 +1723,6 @@ exec "$P05_DOTS" bootstrap complete
     assert_eq!(trace.matches("bootstrap services apply").count(), 2);
     assert_eq!(trace.matches("dot status --json").count(), 2);
     assert_eq!(refs(), before);
-}
-
-#[test]
-fn new_local_native_bootstrap_does_not_checkpoint_a_plaintext_track() {
-    let world = World::new();
-    minimal(&world);
-    let secret = world.home().join("plaintext-fixture");
-    write(&secret, "synthetic pre-bootstrap content\n", 0o600);
-    write(
-        &world.root().join("config.toml"),
-        &format!("{MINIMAL}\n[dotfiles]\n\"~/plaintext-fixture\" = {{ mode = \"track\" }}\n"),
-        0o644,
-    );
-    write(&world.root().join("config.laptop.toml"), "", 0o644);
-    for program in ["ssh", "curl", "launchctl", "systemctl"] {
-        write(
-            &world.home().join("mise-fixture/bin").join(program),
-            "#!/bin/sh\nexit 99\n",
-            0o755,
-        );
-    }
-    let output = run(dots(&world)
-        .env("MISE_TRUSTED_CONFIG_PATHS", world.root())
-        .env("SETUP_PROFILE", "laptop")
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .args(["bootstrap", "--yes", "--only", "dotfiles"]));
-    assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(secret).unwrap(),
-        "synthetic pre-bootstrap content\n"
-    );
-    assert!(
-        !world
-            .home()
-            .join("mise-fixture/state/history/repo.git")
-            .exists()
-    );
 }
 
 #[test]

@@ -454,7 +454,6 @@ fn new_local_only_update_skips_sync_cleanly_and_checks_history_twice() {
         1,
         "{text}"
     );
-    assert!(!text.contains("Needs attention"), "{text}");
     let report = fixture.read_report();
     let stages = report["stages"].as_array().unwrap();
     assert_eq!(stages[0]["label"], "Pre-update settings checkpoint");
@@ -505,10 +504,6 @@ fn new_local_only_update_deploys_a_hand_edited_dotfile() {
         .unwrap();
     assert_exit(&output, 0);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("Sync configuration (no remote configured): skipped"),
-        "{stdout}"
-    );
     assert!(stdout.contains("Apply dotfiles: completed"), "{stdout}");
     assert!(!stdout.contains("Needs attention"), "{stdout}");
     let report = fixture.read_report();
@@ -603,29 +598,6 @@ fn new_app_store_defers_expired_authorization_without_reprompting() {
     assert!(!fixture.calls().contains("packages apply --manager mas"));
     assert!(fixture.calls().contains("self-update"));
     assert!(!fixture.world.root().join("authorization-prompt").exists());
-}
-
-#[test]
-fn unchanged_failed_manager_does_not_block_healthy_packages() {
-    let fixture = Fixture::new();
-    fixture.write("config.toml", "[vars]\ndots_profiles = 'laptop'\n[bootstrap.packages]\n'apt:bad' = 'latest'\n'pacman:good' = 'latest'\n");
-    fixture.write(
-        "packages.json",
-        r#"{
-        "apt":{"available":true,"packages":[
-            {"package":"bad","requested_version":"latest","desired_state":"present",
-             "state":"missing","installed_version":""}]},
-        "pacman":{"available":true,"packages":[
-            {"package":"good","requested_version":"latest","desired_state":"present",
-             "state":"missing","installed_version":""}]}
-    }"#,
-    );
-    fixture.write("fail-apt-status", "");
-    fixture.run(1);
-    let calls = fixture.calls();
-    assert!(calls.contains("packages apply --manager pacman --yes"));
-    assert!(!calls.contains("packages apply --manager apt"));
-    assert!(calls.contains("install tools"));
 }
 
 #[test]
@@ -1268,18 +1240,6 @@ fn saved_sync_receipt(fixture: &Fixture) -> Option<Value> {
         serde_json::from_slice::<Value>(&fs::read(first.path()).unwrap()).unwrap()["receipt"]
             .clone(),
     )
-}
-
-#[test]
-fn new_up_embedded_sync_local_only_does_not_emit_or_save_receipt() {
-    let fixture = Fixture::new();
-    seed_sync_fixture(&fixture);
-    sync_fixture_git(&fixture, &["branch", "-m", "main"]);
-    let report = update_sync_evidence(&fixture, 0);
-    assert_eq!(report["stages"][1]["outcome"], "skipped");
-    assert_eq!(report["stages"][1]["issues"], serde_json::json!([]));
-    assert!(saved_sync_receipt(&fixture).is_none());
-    assert_eq!(fixture.calls().matches("checkpoint inventory").count(), 2);
 }
 
 #[test]

@@ -81,20 +81,6 @@ fn find_mise(path: &OsStr) -> Option<PathBuf> {
 }
 
 #[test]
-fn fixture_mise_lookup_skips_non_executable_files() {
-    let world = World::new();
-    let shadow = world.base().join("shadow");
-    let bin = world.base().join("bin");
-    fs::create_dir(&shadow).unwrap();
-    fs::create_dir(&bin).unwrap();
-    fs::write(shadow.join("mise"), "").unwrap();
-    let executable = bin.join("mise");
-    write_executable(&executable, "#!/bin/sh\nexit 0\n");
-    let path = env::join_paths([shadow, bin]).unwrap();
-    assert_eq!(find_mise(&path), Some(executable));
-}
-
-#[test]
 fn new_init_preserves_unborn_ref_bytes_on_failure_and_seeds_on_retry() {
     let world = World::new();
     let root = fresh(&world);

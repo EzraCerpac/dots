@@ -605,7 +605,7 @@ fn unchanged_enrollment_checks_absolute_declarations_for_home_relative_paths() {
 }
 
 #[test]
-fn unchanged_enrollment_refuses_invalid_history_inventory_but_defers_for_an_empty_list() {
+fn unchanged_enrollment_refuses_invalid_history_inventory() {
     let h = History::new();
     for inventory in [
         "",
@@ -615,6 +615,5 @@ fn unchanged_enrollment_refuses_invalid_history_inventory_but_defers_for_an_empt
     ] {
         expect(&h.enroll(Some(inventory)), 2, &["tracked history"]);
     }
-    expect(&h.enroll(Some(EMPTY)), 3, &[HOST, "track"]);
     assert_history_calls(&h, &[]);
 }

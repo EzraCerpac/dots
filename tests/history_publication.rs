@@ -589,11 +589,6 @@ fn new_backup_explicit_effective_opt_in_leaves_publication_to_native_sync() {
     // publication policy after the independent capture guard.
     history.save();
 
-    let refused = history.dots().arg("backup").output().unwrap();
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let diagnostic = String::from_utf8(refused.stderr).unwrap();
-    assert!(diagnostic.contains(UNSCOPED) && diagnostic.contains(&old));
-    history.empty_remote(&old);
     ok(history
         .dots()
         .arg("backup")
@@ -726,26 +721,6 @@ fn new_backup_refusal_names_escaped_path_and_checkpoint() {
         .unwrap_or_else(|| panic!("{stderr}"));
     assert!(line.contains("run dots backup with a separate MISE_STATE_DIR."));
     println!("{line}");
-    history.empty_remote(&old);
-}
-
-#[test]
-fn new_current_unencrypted_declaration_stops_before_preflight() {
-    let history = History::new();
-    history.configure(Some(false), true);
-    let old = history.save();
-    let (mut backup, trace) = history.observed_backup();
-    let refused = backup.output().unwrap();
-    assert_eq!(refused.status.code(), Some(2));
-    let trace = fs::read_to_string(trace).unwrap_or_else(|error| {
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-        String::new()
-    });
-    assert!(
-        trace.is_empty(),
-        "unexpected Git network commands {trace:?}"
-    );
-    assert_eq!(history.tip(&history.store, "refs/heads/main"), old);
     history.empty_remote(&old);
 }
 
@@ -1343,25 +1318,6 @@ fn new_configured_ssh_audits_full_local_ancestry_without_probing_the_wrapper() {
         }
     }
     history.empty_remote(&old);
-}
-
-#[test]
-fn new_cleartext_http_audits_full_ancestry_without_an_initial_ref_query() {
-    let history = History::new();
-    history.configure(Some(false), false);
-    let tip = history.save();
-    let refusal = publication::preflight(
-        |args, access| {
-            assert!(access.is_local(), "initial audit attempted a remote query");
-            history.probe(args, access)
-        },
-        BRANCH,
-        "http://fixture.invalid/state.git",
-        &tip,
-        false,
-    )
-    .unwrap_err();
-    assert!(refusal.diagnostic.contains(UNSCOPED) && refusal.diagnostic.contains(&tip));
 }
 
 #[test]

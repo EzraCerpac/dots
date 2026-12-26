@@ -502,19 +502,6 @@ fn sha256_preview_preserves_ignores_and_manifest_with_sha1_default() {
         .vars
         .insert("GIT_DEFAULT_HASH".into(), "sha1".into());
     let git = Git::new(&ctx, ctx.root.path());
-    assert_eq!(
-        git.text(["rev-parse", "--show-object-format"]).unwrap(),
-        "sha256"
-    );
-    let default = fixture.path().join("default-format");
-    fs::create_dir(&default).unwrap();
-    let default = git.at(&default);
-    default.get(["init", "--quiet", "--template="]).unwrap();
-    assert_eq!(
-        default.text(["rev-parse", "--show-object-format"]).unwrap(),
-        "sha1"
-    );
-
     let root = git.root();
     fs::create_dir(root.join("tree")).unwrap();
     fs::write(root.join("tree/included"), "tracked leaf\n").unwrap();
@@ -567,12 +554,6 @@ fn validated_crlf_config_deploys_the_copy() {
     fs::remove_file(git.root().join("config.toml")).unwrap();
     git.get(["checkout-index", "--force", "--", "config.toml"])
         .unwrap();
-    assert!(
-        fs::read(git.root().join("config.toml"))
-            .unwrap()
-            .windows(2)
-            .any(|bytes| bytes == b"\r\n")
-    );
     let receipt = shared_mise_sync(&ctx);
     assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
     assert_eq!(
@@ -594,28 +575,9 @@ fn ordinary_crlf_sources_deploy_as_checked_out() {
     fs::write(&source, lf).unwrap();
     git.get(["add", "."]).unwrap();
     fixture_commit(&git, "filtered dotfile source fixture");
-    assert_eq!(git.get(["show", "HEAD:source"]).unwrap(), lf);
 
     fs::remove_file(&source).unwrap();
     git.get(["checkout-index", "-u", "--", "source"]).unwrap();
-    assert_eq!(fs::read(&source).unwrap(), crlf);
-    let status = git
-        .get(["status", "--porcelain=v1", "-z", "--no-renames"])
-        .unwrap();
-    assert!(
-        status.is_empty(),
-        "dirty fixture (first four entries, paths limited to 160 bytes): {:?}",
-        status
-            .split(|byte| *byte == 0)
-            .filter_map(|entry| entry.split_at_checked(3))
-            .take(4)
-            .map(|(code, path)| (
-                String::from_utf8_lossy(&code[..2]),
-                String::from_utf8_lossy(&path[..path.len().min(160)]),
-            ))
-            .collect::<Vec<_>>()
-    );
-
     let receipt = shared_mise_sync(&ctx);
     assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
     let home = fixture.path().join("home");

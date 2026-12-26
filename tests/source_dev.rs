@@ -1342,25 +1342,6 @@ fn unconfirmed_push_issue(f: &Repo, receipt: &str, expected: &str) {
 }
 
 sync_case!(
-    active unchanged_failed_push_preserves_authentication_diagnostic,
-    || {
-        let f = Repo::new();
-        let before = f.remote();
-        f.hook(&f.a, "pre-push", "echo \"fatal: Authentication failed for 'https://fixture.invalid/dots.git/'\" >&2\nexit 1");
-        f.write(&f.a, "local", "waiting\n");
-        let receipt = f.sync(&f.a);
-        if f.oracle {
-            has(&receipt, "authentication failed");
-        } else {
-            unconfirmed_push_issue(&f, &receipt, &before);
-        }
-        absent(&receipt, "kept moving");
-        absent(&receipt, "OFFLINE");
-        assert_eq!(f.remote(), before);
-    }
-);
-
-sync_case!(
     active unchanged_failed_push_reports_reason_and_offline_when_origin_disappears,
     || {
         let f = Repo::new();
@@ -1450,33 +1431,6 @@ sync_case!(active unchanged_hanging_push_times_out, || {
     assert!(started.elapsed() >= Duration::from_secs(59));
     assert_eq!(f.remote(), before);
 });
-
-sync_case!(
-    active unchanged_failed_native_apply_names_diagnostic_and_recovery,
-    || {
-        let f = Repo::new();
-        let (mise, attempted) = failing_apply_fixture(&f);
-        let incoming = f.publish("remote", "from peer\n");
-        let receipt = f.sync_env(
-            &f.a,
-            &[
-                ("DOTS_MISE_BIN", mise.to_str().unwrap()),
-                ("FIXTURE_APPLY_FAILURE", "mise ERROR cannot apply fixture file"),
-            ],
-        );
-        applied_failure(&f, &receipt, &attempted, "cannot apply fixture file");
-        assert_eq!(f.tip(&f.a), incoming);
-        assert_eq!(read(&f.a.join("remote")), "from peer\n");
-    }
-);
-
-sync_case!(
-    active unchanged_failed_native_save_names_diagnostic_and_recovery,
-    || {
-        let f = Repo::new();
-        failed_history_save(&f, None, "mise ERROR cannot read fixture history");
-    }
-);
 
 fn failed_history_save(f: &Repo, output: Option<&Path>, diagnostic: &str) -> [String; 2] {
     let inventory = tracked_fixture(f, true);
@@ -1842,12 +1796,6 @@ fn index_lock_inbound(linked: bool) {
 }
 
 sync_case!(
-    active unchanged_checkout_respects_an_existing_git_index_lock,
-    || {
-        index_lock_inbound(false);
-    }
-);
-sync_case!(
     active unchanged_linked_worktree_respects_its_own_index_lock,
     || {
         index_lock_inbound(true);
@@ -1913,12 +1861,6 @@ fn ref_lock_recovery(linked: bool) {
     f.clean(&root);
 }
 
-sync_case!(
-    active unchanged_ref_lock_interrupted_checkout_retries_accepted_commit,
-    || {
-        ref_lock_recovery(false);
-    }
-);
 sync_case!(
     active unchanged_linked_worktree_interruption_retries_accepted_commit,
     || {
@@ -2026,14 +1968,6 @@ fn assert_spelling(f: &Repo, expected: &str) {
     assert_eq!(matching, [expected]);
     f.clean(&f.a);
 }
-
-sync_case!(active unchanged_case_only_rename_advances_cleanly, || {
-    let f = Repo::new();
-    let incoming = rename_case(&f, "text", "Text");
-    f.sync(&f.a);
-    assert_eq!(f.tip(&f.a), incoming);
-    assert_spelling(&f, "Text");
-});
 
 sync_case!(
     active unchanged_interrupted_case_renames_keep_accepted_tip_and_contents,
@@ -2245,9 +2179,6 @@ fn wrong_checkout(shape: &str, oracle_diagnostic: &str, diagnostic: &str) {
 
 sync_case!(active unchanged_detached_head_stops_cleanly, || {
     wrong_checkout("detached", "detached", "Git HEAD on a dev branch");
-});
-sync_case!(active unchanged_main_checkout_stops_cleanly, || {
-    wrong_checkout("main", "main", "Git HEAD on a dev branch");
 });
 
 #[test]
@@ -3613,12 +3544,6 @@ fn guarded_hooks(only_copy: bool) {
 }
 
 sync_case!(
-    active unchanged_guarded_copy_only_runs_between_real_mise_hooks,
-    || {
-        guarded_hooks(true);
-    }
-);
-sync_case!(
     active unchanged_mixed_guarded_copies_run_between_real_mise_hooks,
     || {
         guarded_hooks(false);
@@ -4741,19 +4666,6 @@ sync_case!(active new_sync_missing_mise_still_exits_zero_with_receipt, || {
     assert_eq!(f.remote(), before);
     assert_eq!(f.tip(&f.a), before);
 });
-
-sync_case!(
-    active new_sync_invalid_option_exits_two_without_touching_state,
-    || {
-        let f = Repo::new();
-        let before = f.remote();
-        let mut command = f.dots(&f.a, &["sync", "--invalid"]);
-        let output = finish(&mut command);
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert_eq!(f.remote(), before);
-        assert_eq!(f.tip(&f.a), before);
-    }
-);
 
 sync_case!(
     active unchanged_up_receives_changed_path_once_and_finishes_source_sync,

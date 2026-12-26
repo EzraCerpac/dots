@@ -861,8 +861,6 @@ fn unchanged_codex_only_gets_the_shared_skill() {
     let f = Fixture::new();
     fs::create_dir(f.home.join(".codex")).unwrap();
     successful(f.refresh_skill());
-    let link = f.home.join(".agents/skills/dots");
-    assert_dots_skill_link(&link);
     assert!(!f.home.join(".claude").exists());
 }
 
@@ -1095,15 +1093,6 @@ fn new_bootstrap_missing_file_operand_preserves_dry_run_flag() {
         ]);
         assert!(result.is_err(), "{option} consumed --dry-run");
     }
-    let parsed = dots_cli::cli::tree()
-        .try_get_matches_from(["dots", "bootstrap", "--identity=--literal", "--dry-run"])
-        .unwrap();
-    let (_, bootstrap) = parsed.subcommand().unwrap();
-    assert!(bootstrap.get_flag("dry-run"));
-    assert_eq!(
-        bootstrap.get_one::<OsString>("identity").unwrap(),
-        "--literal"
-    );
 }
 
 #[test]

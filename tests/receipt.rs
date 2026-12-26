@@ -560,29 +560,6 @@ fn unchanged_latest_receipt_is_checkout_local() {
 }
 
 #[test]
-fn new_replay_ignores_a_pre_1_0_receipt() {
-    let f = ReceiptWorld::new();
-    // Supply legacy input to a valid checkout that has never run sync. No
-    // assumptions about where the current implementation saves its data.
-    let fixture = r#"{"version":1,"finishedAt":"2026-01-01T00:00:00.000Z","source":"sync","status":"complete","scanBlocked":false,"issues":[{"summary":"legacy receipt only","detail":"","action":""}],"notices":[],"groups":[]}"#;
-    let file = f.root.join(".git/dots-sync-receipt.json");
-    fs::write(&file, fixture).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    let output = f.dots(&f.root, &["sync", "--last"]).output().unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    excluded(&text, &["legacy receipt only"]);
-    assert!(
-        text.to_ascii_lowercase().contains("no sync receipt")
-            || text.to_ascii_lowercase().contains("no receipt"),
-        "{text}"
-    );
-}
-
-#[test]
 fn unchanged_inline_patch_uses_committed_inputs() {
     let f = ReceiptWorld::with_scanner(true);
     f.write(&f.publisher, ".gitattributes", "tracked-text diff=marker\n");

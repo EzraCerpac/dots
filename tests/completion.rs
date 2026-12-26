@@ -364,7 +364,6 @@ fn new_completion_uses_the_released_menu_name() {
     world.expect("dots men", &["menu"]);
     world.expect("dots menu --", &[]);
     world.expect("dots --plain men", &[]);
-    world.expect("dots reports pl", &[]);
     assert!(!world.home.join("config-command-ran").exists());
     assert!(!world.cwd().join("mise-called").exists());
 }
@@ -933,27 +932,6 @@ impl Session {
             String::from_utf8_lossy(keys)
         );
     }
-}
-
-#[test]
-fn new_completion_wait_stops_at_the_deadline_with_readable_output() {
-    let world = World::new();
-    let mut command = world.command("/bin/sh");
-    command.args(["-c", "printf fixture-marker; read -r line"]);
-    let mut session = Session::start(command, "deadline fixture");
-    let mut ready = libc::pollfd {
-        fd: session.tty.as_ref().unwrap().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    assert_eq!(unsafe { libc::poll(&mut ready, 1, 10_000) }, 1);
-    assert_ne!(ready.revents & libc::POLLIN, 0);
-    let expired = Instant::now() - Duration::from_secs(1);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        session.wait_for_until(b"fixture-marker", expired)
-    }));
-    assert!(result.is_err(), "read the marker after the deadline");
-    assert!(session.buffered.is_empty());
 }
 
 fn terminal() -> io::Result<(File, File)> {

@@ -1,0 +1,53 @@
+name: Rerun unassigned Mac jobs
+
+# GitHub sometimes cancels Mac jobs before giving them a runner.
+# This runs from the default branch with write access to Actions, so it must never check out the tested code.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  rerun:
+    # Attempts 1 and 2 may be rerun, so a run gets at most two retries.
+    # Superseded runs end as cancelled, not failure.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Rerun failed jobs if only missing Mac runners failed the run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          # The ci job fails whenever another job does, so it says nothing by itself.
+          unassigned=$(gh api --paginate --slurp "$run/attempts/$ATTEMPT/jobs?per_page=100" | jq -r '
+            [.[].jobs[] | select(.name != "ci" and .conclusion != "success" and .conclusion != "skipped")]
+            | if all(.[]; .conclusion == "cancelled" and .runner_id == 0 and .steps == []
+                  and any(.labels[]; startswith("macos-")))
+              then .[].name else empty end')
+          if [[ -z "$unassigned" ]]; then
+            echo "Not rerunning: something other than a missing Mac runner failed." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Rerunning an outdated pull request run would cancel the run for its newer commit.
+          if [[ "$EVENT" == pull_request ]]; then
+            head=$(gh api "repos/$HEAD_REPO/git/ref/heads/$HEAD_BRANCH" --jq .object.sha) || head=
+            if [[ "$head" != "$HEAD_SHA" ]]; then
+              echo "Not rerunning: the pull request branch has moved or is gone." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          gh api --method POST "$run/rerun-failed-jobs"
+          printf 'Rerunning after attempt %s. No runner was assigned to:\n%s\n' "$ATTEMPT" "$unassigned" | tee -a "$GITHUB_STEP_SUMMARY"

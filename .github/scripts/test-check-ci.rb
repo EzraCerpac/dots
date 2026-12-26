@@ -205,3 +205,50 @@ Dir.mktmpdir do |dir|
     check.call("failed package group", rows, "package group: expected success, got failure")
   end
 end
+
+# A run is retried only when missing Mac runners are the sole cause of its failure.
+rerun = YAML.load_file(".github/workflows/rerun-unassigned.yml")
+raise "rerun has unexpected permissions" unless rerun.fetch("permissions") == { "actions" => "write", "contents" => "read" }
+rerun_job = rerun.fetch("jobs").fetch("rerun")
+raise "rerun must stop after two retries" unless rerun_job.fetch("if").end_with?("conclusion == 'failure' && github.event.workflow_run.run_attempt < 3")
+raise "rerun must not check out code" if rerun_job.fetch("steps").any? { |entry| entry.key?("uses") }
+Dir.mktmpdir do |dir|
+  File.write(File.join(dir, "gh"), <<~'SH')
+    #!/bin/sh
+    case "$*" in
+      *--method*) echo "$*" >> "$POSTS" ;;
+      *git/ref/heads/*) echo "$BRANCH_SHA" ;;
+      *) cat "$JOBS_RESPONSE" ;;
+    esac
+  SH
+  File.chmod(0755, File.join(dir, "gh"))
+  posts = File.join(dir, "posts")
+  passed = { "name" => "Rust lint", "conclusion" => "success", "runner_id" => 73, "steps" => [{}], "labels" => ["ubuntu-24.04"] }
+  ci = passed.merge("name" => "ci", "conclusion" => "failure")
+  missing = { "name" => "Package (darwin-arm64)", "conclusion" => "cancelled", "runner_id" => 0, "steps" => [], "labels" => ["macos-26"] }
+  failed = passed.merge("name" => "Rust tests (aarch64-apple-darwin)", "conclusion" => "failure", "labels" => ["macos-26"])
+  [
+    ["missing Mac runner", [passed, missing, ci], "push", "new", true],
+    ["missing Mac runner on a current pull request", [passed, missing, ci], "pull_request", "old", true],
+    ["missing Mac runner on an outdated pull request", [passed, missing, ci], "pull_request", "new", false],
+    ["missing Mac runner and a failed test", [missing, failed, ci], "push", "old", false],
+    ["failed Mac test", [passed, failed, ci], "push", "old", false],
+    ["missing Linux runner", [missing.merge("labels" => ["ubuntu-24.04"]), ci], "push", "old", false],
+    ["Mac job cancelled on a runner", [missing.merge("runner_id" => 73), ci], "push", "old", false],
+    ["failed ci job alone", [passed, ci], "push", "old", false]
+  ].each do |label, rows, event, branch_sha, expected|
+    FileUtils.rm_f(posts)
+    File.write(File.join(dir, "jobs.json"), JSON.generate(rows.each_slice(2).map { |page| { "jobs" => page } }))
+    _, stderr, status = Open3.capture3(
+      { "PATH" => "#{dir}:#{ENV.fetch('PATH')}", "JOBS_RESPONSE" => File.join(dir, "jobs.json"), "POSTS" => posts,
+        "BRANCH_SHA" => branch_sha, "GITHUB_REPOSITORY" => "example/dots", "GITHUB_STEP_SUMMARY" => File.join(dir, "summary"),
+        "RUN_ID" => "7", "ATTEMPT" => "1", "EVENT" => event, "HEAD_REPO" => "example/dots", "HEAD_BRANCH" => "topic", "HEAD_SHA" => "old" },
+      "bash", "-eo", "pipefail", "-c", rerun_job.fetch("steps").first.fetch("run")
+    )
+    raise "#{label}: #{stderr}" unless status.success?
+    requests = File.exist?(posts) ? File.read(posts) : ""
+    wanted = expected ? "api --method POST repos/example/dots/actions/runs/7/rerun-failed-jobs\n" : ""
+    raise "#{label}: unexpected requests #{requests.inspect}" unless requests == wanted
+    puts "Rerun: #{label} → #{expected ? 'retried' : 'left alone'}"
+  end
+end

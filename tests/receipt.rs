@@ -928,6 +928,11 @@ fn new_replay_never_reaches_mise_for_a_scanner() {
     assert!(!calls.exists(), "a direct scanner invoked mise");
 
     let scanner = f.tools.join("gitleaks");
+    // macOS scans each new executable file on its first launch, which can
+    // outlast the replay's deadline. Keep the scanner that already ran.
+    let direct = f.fixture.join("direct");
+    fs::create_dir(&direct).unwrap();
+    fs::hard_link(&scanner, direct.join("gitleaks")).unwrap();
     let mut reached = Vec::new();
     for (case, target) in [
         ("missing", None),
@@ -949,9 +954,6 @@ fn new_replay_never_reaches_mise_for_a_scanner() {
     assert!(reached.is_empty(), "replay invoked mise: {reached:#?}");
 
     // A direct scanner behind the shim still screens the patch.
-    let direct = f.fixture.join("direct");
-    fs::create_dir(&direct).unwrap();
-    executable(&direct.join("gitleaks"), SCANNER);
     let mut command = f.dots(&f.root, &["sync", "--last"]);
     command.env("PATH", std::env::join_paths([&f.tools, &direct]).unwrap());
     f.terminal(command);

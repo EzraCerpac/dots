@@ -21,6 +21,20 @@ fn dots_bin() -> PathBuf {
     path
 }
 
+/// Call this before writing an executable script to `path`.
+///
+/// macOS can scan a new executable file on its first launch, one file at a time
+/// across the machine, which outlasts the probe deadlines in `dots`. The scan
+/// belongs to the file, not its contents, so launch an empty script there first.
+fn clear_launch_scan(path: &Path) {
+    if cfg!(target_os = "macos") && !path.exists() {
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(path).status().unwrap();
+        assert!(status.success(), "{status}");
+    }
+}
+
 struct Fixture {
     world: World,
     base: PathBuf,
@@ -97,6 +111,7 @@ impl Fixture {
     fn script(&self, name: &str, contents: &str) -> PathBuf {
         let path = self.base.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        clear_launch_scan(&path);
         // Keep the executable's write descriptor out of the parallel
         // libtest process, where an unrelated fork could inherit it.
         let status = self

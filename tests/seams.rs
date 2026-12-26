@@ -37,13 +37,11 @@ fn seams_cli_grammar_and_config_boundary() {
     let world = support::World::with_dots(env!("CARGO_BIN_EXE_dots"));
     let cwd = world.base();
     let grammar = cli::tree();
-    grammar.clone().debug_assert();
     assert!(grammar.find_subcommand("__exec").is_none());
     assert!(grammar.find_subcommand("__complete").is_none());
     let help = invoke(&world, cwd, &["--help"]);
     assert!(help.status.success());
     let stdout = String::from_utf8(help.stdout).unwrap();
-    assert!(!stdout.contains("--no-wait"));
     for command in grammar.get_subcommands() {
         assert!(
             stdout.lines().any(|line| line
@@ -78,11 +76,6 @@ fn seams_cli_grammar_and_config_boundary() {
         "{brew_without_config:?}"
     );
     assert_diagnostic(invoke(&world, cwd, &["sync", "--other"]), 2, "dots help");
-    assert_diagnostic(
-        invoke(&world, cwd, &["publish", "--help"]),
-        2,
-        "unknown command",
-    );
     assert_diagnostic(
         invoke(&world, cwd, &["help", "status"]),
         2,

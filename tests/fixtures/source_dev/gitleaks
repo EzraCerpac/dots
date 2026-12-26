@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+report=''
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    --report-path) report=$2; shift ;;
+    --report-path=*) report=${1#*=} ;;
+  esac
+  shift
+done
+if [ -n "$report" ]; then printf '[]\n' > "$report"; fi

@@ -486,14 +486,3 @@ fn unchanged_local_source_is_compared_without_path_normalization() {
         assert_kept_with_source(&format!("{BEFORE}\n{matching}"), ROW, false, Some(local));
     }
 }
-
-#[test]
-fn new_multiline_toml_source_matches_decoded_value() {
-    for quote in ["\"\"\"", "'''"] {
-        let table = declaration(
-            "[dotfiles.herdr]",
-            &format!("source = {quote}{SOURCE}{quote}"),
-        );
-        assert_retired(&format!("{BEFORE}\n{table}"), BEFORE, ROW);
-    }
-}

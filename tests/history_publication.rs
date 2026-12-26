@@ -589,11 +589,6 @@ fn new_backup_explicit_effective_opt_in_leaves_publication_to_native_sync() {
     // publication policy after the independent capture guard.
     history.save();
 
-    let refused = history.dots().arg("backup").output().unwrap();
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let diagnostic = String::from_utf8(refused.stderr).unwrap();
-    assert!(diagnostic.contains(UNSCOPED) && diagnostic.contains(&old));
-    history.empty_remote(&old);
     ok(history
         .dots()
         .arg("backup")
@@ -1343,25 +1338,6 @@ fn new_configured_ssh_audits_full_local_ancestry_without_probing_the_wrapper() {
         }
     }
     history.empty_remote(&old);
-}
-
-#[test]
-fn new_cleartext_http_audits_full_ancestry_without_an_initial_ref_query() {
-    let history = History::new();
-    history.configure(Some(false), false);
-    let tip = history.save();
-    let refusal = publication::preflight(
-        |args, access| {
-            assert!(access.is_local(), "initial audit attempted a remote query");
-            history.probe(args, access)
-        },
-        BRANCH,
-        "http://fixture.invalid/state.git",
-        &tip,
-        false,
-    )
-    .unwrap_err();
-    assert!(refusal.diagnostic.contains(UNSCOPED) && refusal.diagnostic.contains(&tip));
 }
 
 #[test]

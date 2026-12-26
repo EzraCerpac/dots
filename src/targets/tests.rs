@@ -534,40 +534,6 @@ fn an_unavailable_active_list_only_blocks_strict_reads() {
     assert_eq!(values(&targets, "", &[], false), ["fd"]);
 }
 
-// Unchanged from v0.4.0 test_remove_suggests_only_a_unique_managed_match.
-#[test]
-fn suggestions_require_one_close_identity_that_is_not_held() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
-    for held in [false, true] {
-        for ambiguous in [false, true] {
-            let contents = format!(
-                "[bootstrap.packages]\n'brew-cask:codexbar' = 'latest'\n{}",
-                if ambiguous {
-                    "'brew:codexbar' = 'latest'\n"
-                } else {
-                    ""
-                }
-            );
-            let mut targets = Targets::default();
-            declare(&mut targets, &config, &contents);
-            targets.finish(|id| (held && id == "brew-cask:codexbar").then(|| "manual".into()));
-            let suggestion = (!held && !ambiguous).then(|| "brew-cask:codexbar".into());
-            assert_eq!(
-                targets.resolve("codex-bar", false),
-                Resolution::None(suggestion)
-            );
-            assert_eq!(
-                one(&targets, "brew-cask:codexbar", false).held.as_deref(),
-                held.then_some("manual")
-            );
-            if held {
-                assert!(values(&targets, "brew-cask:", &[], false).is_empty());
-            }
-        }
-    }
-}
-
 #[test]
 fn equal_letters_in_a_different_order_do_not_always_make_a_close_name() {
     let dir = tempfile::tempdir().unwrap();

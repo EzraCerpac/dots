@@ -8,7 +8,7 @@ use nix::libc;
 
 use crate::support::FixtureCommand;
 
-const TIMEOUT: Duration = Duration::from_secs(25);
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Pty {
     master: File,

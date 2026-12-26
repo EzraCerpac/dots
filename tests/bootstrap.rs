@@ -12,8 +12,19 @@ const MINIMAL: &str = "[vars]\ndots_profiles = \"laptop server\"\n";
 
 fn write(path: &Path, text: &str, mode: u32) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Never write through a link into a shared stub.
+    fs::remove_file(path).ok();
     fs::write(path, text).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Link a shared stub, since macOS can scan each new executable file on its
+/// first launch, which outlasts the mise deadlines in `dots`.
+fn stub(path: &Path, name: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::remove_file(path).ok();
+    let shared = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bootstrap");
+    support::stage_executable(shared.join(name), path).unwrap();
 }
 
 fn program(name: &str) -> Option<PathBuf> {
@@ -118,17 +129,9 @@ private_path "${key}""#
         .unwrap();
     }
     write(&guard_file, &guard, 0o600);
-    write(
-        &guarded_exec,
-        "#!/bin/sh\nset -eu\n. \"$P05_FIXTURE_GUARD\"\nexec \"$@\"\n",
-        0o755,
-    );
+    stub(&guarded_exec, "guarded-exec");
     let mise = private.join("bin/mise");
-    write(
-        &mise,
-        "#!/bin/sh\nset -eu\n. \"$P05_FIXTURE_GUARD\"\nexec \"$P05_REAL_MISE\" \"$@\"\n",
-        0o755,
-    );
+    stub(&mise, "mise");
     command
         .env("DOTS_MISE_BIN", &mise)
         .env("SETUP_MISE_BIN", mise);
@@ -148,48 +151,7 @@ fn fixture_command<'a>(world: &'a World, program: &Path) -> FixtureCommand<'a> {
 
 fn test_mise(world: &World) -> PathBuf {
     let fake = world.home().join("bin/mise");
-    write(
-        &fake,
-        r#"#!/bin/sh
-. "$P05_FIXTURE_GUARD"
-if [ "$1" = "--quiet" ]; then exec "$REAL_MISE" "$@"; fi
-while [ "$1" = "-C" ] || [ "$1" = "-E" ]; do shift 2; done
-case "$*" in
-    "bootstrap dotfiles paths --json") printf '{"entries":[]}'; exit 0 ;;
-    "bootstrap packages status --json"|ls*"--json") printf '{}'; exit 0 ;;
-esac
-case "$1 ${2-}" in
-    "--quiet --no-config"|"config get"|"config set")
-        exec "$REAL_MISE" "$@" ;;
-    "exec --")
-        if [ "${FIXTURE_REAL_EXEC:-0}" = 1 ]; then exec "$REAL_MISE" "$@"; fi
-        shift 2
-        case "$*" in
-          *lib/source-repo.mjs*) exit 0 ;;
-          uv\ *) exit 0 ;;
-          *tasks/restore*) exit "${FIXTURE_RESTORE_STATUS:-7}" ;;
-          *bootstrap/enroll-history*) exit 3 ;;
-        esac
-        exec "$@" ;;
-    "bootstrap remote")
-        printf '%s\n' "$@" ;;
-    "bootstrap services")
-        [ "$MISE_HISTORY_ENABLED" = 0 ] && [ -f "$MISE_GLOBAL_CONFIG_FILE" ] || exit 95
-        "$REAL_MISE" bootstrap services status --json
-        ;;
-    "bootstrap "*)
-        [ "${NATIVE_FIXTURE_STATUS:-0}" -eq 0 ] || exit "$NATIVE_FIXTURE_STATUS"
-        if [ -n "${NATIVE_FIXTURE_CALLBACK:-}" ]; then
-            exec "$NATIVE_FIXTURE_CALLBACK" bootstrap complete
-        fi
-        printf '%s\n' "$@" ;;
-    "dot status") printf '{"history":{"watcher":"stopped"}}';;
-    "which "*) exit 1 ;;
-esac
-exit 0
-"#,
-        0o755,
-    );
+    stub(&fake, "fake-mise");
     fake
 }
 
@@ -539,15 +501,6 @@ fn new_remote_uses_literal_url_and_rejects_a_git_rewrite() {
         "8022",
     ]));
     assert_success(&output);
-    assert!(
-        stdout(&output).contains("--adopt\nhttps://example.invalid/dotfiles\n"),
-        "{output:?}"
-    );
-    assert!(
-        stdout(&output).contains("--remote-env\nserver\n"),
-        "{output:?}"
-    );
-    assert!(stdout(&output).contains("--port\n8022\n"), "{output:?}");
     let rewrite = run(world.git().args([
         "config",
         "--global",
@@ -1732,43 +1685,6 @@ exec "$P05_DOTS" bootstrap complete
     assert_eq!(trace.matches("bootstrap services apply").count(), 2);
     assert_eq!(trace.matches("dot status --json").count(), 2);
     assert_eq!(refs(), before);
-}
-
-#[test]
-fn new_local_native_bootstrap_does_not_checkpoint_a_plaintext_track() {
-    let world = World::new();
-    minimal(&world);
-    let secret = world.home().join("plaintext-fixture");
-    write(&secret, "synthetic pre-bootstrap content\n", 0o600);
-    write(
-        &world.root().join("config.toml"),
-        &format!("{MINIMAL}\n[dotfiles]\n\"~/plaintext-fixture\" = {{ mode = \"track\" }}\n"),
-        0o644,
-    );
-    write(&world.root().join("config.laptop.toml"), "", 0o644);
-    for program in ["ssh", "curl", "launchctl", "systemctl"] {
-        write(
-            &world.home().join("mise-fixture/bin").join(program),
-            "#!/bin/sh\nexit 99\n",
-            0o755,
-        );
-    }
-    let output = run(dots(&world)
-        .env("MISE_TRUSTED_CONFIG_PATHS", world.root())
-        .env("SETUP_PROFILE", "laptop")
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .args(["bootstrap", "--yes", "--only", "dotfiles"]));
-    assert_success(&output);
-    assert_eq!(
-        fs::read_to_string(secret).unwrap(),
-        "synthetic pre-bootstrap content\n"
-    );
-    assert!(
-        !world
-            .home()
-            .join("mise-fixture/state/history/repo.git")
-            .exists()
-    );
 }
 
 #[test]

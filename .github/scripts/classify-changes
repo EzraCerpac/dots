@@ -53,7 +53,9 @@ matrix=$(jq -cn --argjson full "$full" '
         {runner:"macos-15-intel", target:"x86_64-apple-darwin", platform:"darwin-amd64"}
     ] as $mac |
     {
-        native: {include:($linux + if $full then $mac else $mac[:1] end)},
+        native: {include:([
+            $linux[], $mac[0] | . + {part:""}
+        ] + if $full then [$mac[1] + ({part:" 1/2"}, {part:" 2/2"})] else [] end)},
         packages: {include:(if $full then $linux + $mac else [] end)}
     }
 ')

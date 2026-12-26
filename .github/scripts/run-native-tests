@@ -2,6 +2,21 @@
 set -euo pipefail
 
 target=${1:?missing native target}
+part=${2-}
+# The slow Intel Mac suite is split: source_dev takes a third of it on its own.
+suites=(--test '*')
+case "$part" in
+    "") ;;
+    " 1/2") suites=(--test source_dev) ;;
+    " 2/2")
+        suites=()
+        for file in tests/*.rs; do
+            name=$(basename "$file" .rs)
+            [[ "$name" == source_dev ]] || suites+=(--test "$name")
+        done
+        ;;
+    *) echo "Unknown test part: $part" >&2; exit 2 ;;
+esac
 cargo_test() { .mise/rust-cargo test --locked --target "$target" "$@"; }
 if [[ "$target" == *-apple-darwin ]]; then
     # The Mac jobs finish last, and most tests wait on child processes, so run
@@ -10,9 +25,11 @@ if [[ "$target" == *-apple-darwin ]]; then
     threads=$((2 * $(getconf _NPROCESSORS_ONLN)))
     # The supervisor's terminal and signal fixtures must not overlap. Other
     # library tests that raise a signal do it in a process of their own.
-    cargo_test --lib -- supervisor:: --test-threads 1
-    cargo_test --lib -- --skip supervisor:: --test-threads "$threads"
-    cargo_test --bins --test '*' -- --test-threads "$threads"
+    if [[ "$part" != " 2/2" ]]; then
+        cargo_test --lib -- supervisor:: --test-threads 1
+        cargo_test --lib -- --skip supervisor:: --test-threads "$threads"
+    fi
+    cargo_test --bins "${suites[@]}" -- --test-threads "$threads"
 else
     cargo_test --lib -- --test-threads 1
     cargo_test --bins --test '*'

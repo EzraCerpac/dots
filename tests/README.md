@@ -58,7 +58,7 @@ On DriehuisNAS, run each test command through `mise run nas:build --`.
 
 In CI, a pull request into `main` that changes code runs the Linux tests and one ARM macOS test job, and skips packaging.
 A pull request that touches `packaging/**`, `.github/workflows/**`, `.github/scripts/**`, `.github/actions/**`, `Cargo.toml` or `Cargo.lock`, and every code push to `main` and every tag, takes the full route instead.
-The full route adds the Intel macOS tests, all four package jobs and real install checks.
+The full route adds the Intel macOS tests in two jobs, all four package jobs and real install checks.
 
 Name a case `unchanged_` when v0.4.0 passes it too,
 and `new_` when it covers behaviour that v0.4.0 lacks.

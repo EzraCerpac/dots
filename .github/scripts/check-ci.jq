@@ -10,7 +10,7 @@ def group($id; $selected; $names; $placeholder):
     group("changes"; true; ["Classify changes"]; null),
     group("secrets"; true; ["Secret scan"]; null),
     group("lint"; $code; ["Rust lint"]; null),
-    group("native"; $code; [$matrix.native.include[] | "Rust tests (\(.target))"]; "Rust tests (${{ matrix.target }})"),
+    group("native"; $code; [$matrix.native.include[] | "Rust tests (\(.target)\(.part))"]; "Rust tests (${{ matrix.target }}${{ matrix.part }})"),
     group("distros"; $code; ["Fedora", "Arch", "Alpine"] | map("Rust tests (\(.))"); "Rust tests (${{ matrix.distro }})"),
     group("package"; $extended; [$matrix.packages.include[] | "Package (\(.platform))"]; "Package (${{ matrix.platform }})"),
     group("assets"; $extended; ["Assemble release assets"]; null),

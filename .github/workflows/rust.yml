@@ -71,7 +71,7 @@ jobs:
       - run: .mise/rust-cargo clippy --locked --all-targets -- -D warnings
 
   native:
-    name: Rust tests (${{ matrix.target }})
+    name: Rust tests (${{ matrix.target }}${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
@@ -81,6 +81,7 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.matrix).native }}
     env:
       TARGET: ${{ matrix.target }}
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -99,7 +100,7 @@ jobs:
         run: |
           export PATH="$GITHUB_WORKSPACE/.github/scripts/scenario-bin:$PATH"
           for tool in bash zsh fish git jq age age-keygen mise gitleaks; do command -v "$tool"; done
-          bash .github/scripts/run-native-tests "$TARGET"
+          bash .github/scripts/run-native-tests "$TARGET" "$PART"
       - name: Run dots init and dots up in a fresh container
         if: matrix.platform == 'linux-amd64' && needs.changes.outputs.full == 'false'
         run: bash .github/scripts/run-first-run "target/$TARGET/debug/dots"

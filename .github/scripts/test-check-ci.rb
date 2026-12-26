@@ -130,8 +130,8 @@ Dir.mktmpdir do |dir|
     ["ordinary PR", true, false, "CI", 9],
     ["Markdown PR", false, false, "CI", 2],
     ["Markdown main push", false, true, "CI", 2],
-    ["full CI", true, true, "CI", 19],
-    ["reusable Release", true, true, "Release", 19]
+    ["full CI", true, true, "CI", 20],
+    ["reusable Release", true, true, "Release", 20]
   ].each do |label, code, full, workflow, count|
     matrix = full ? full_matrix : short_matrix
     selected = %w[changes secrets]

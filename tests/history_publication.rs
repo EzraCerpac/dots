@@ -2217,12 +2217,13 @@ fn new_interrupt_typed_at_a_reader_with_the_terminal_keeps_its_status() {
     history.configure(Some(true), true);
     let tip = history.save();
     for on_interrupt in ["exit 42", "echo stopped; exit 42"] {
-        // Stop within a reply, as a wrapper that prompts would.
+        // Stop within a reply, as a wrapper that prompts would. BusyBox's own
+        // `read` polls the terminal first, so it never asks to be foreground.
         let (mut backup, log) = backup_with_batch(
             &history,
             &format!(
                 "trap '{on_interrupt}' INT; printf 1111\n\
-                 while :; do IFS= read -r line </dev/tty; done"
+                 while :; do dd if=/dev/tty bs=1 count=1 >/dev/null 2>&1; done"
             ),
         );
         let (mut master, mut slave) = (-1, -1);

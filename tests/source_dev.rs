@@ -1729,6 +1729,198 @@ sync_case!(
     }
 );
 
+/// Runs the real gitleaks and records the revisions of each scan it is given.
+struct Scans<'a> {
+    log: PathBuf,
+    f: &'a Repo,
+}
+
+impl<'a> Scans<'a> {
+    fn new(f: &'a Repo) -> Self {
+        let log = f.scratch.join("scanned-ranges");
+        let real = f
+            .gitleaks_real
+            .as_ref()
+            .expect("real gitleaks on fixture PATH");
+        script(
+            &f.tools.join("gitleaks"),
+            &format!(
+                "for arg do case $arg in --log-opts=*) printf '%s\\n' \"$arg\" >> {} ;; esac; done\nexec {} \"$@\"",
+                sh(&log),
+                sh(real)
+            ),
+        );
+        Self { log, f }
+    }
+
+    /// Syncs A and returns its receipt with the `REV ^REV...` ranges it scanned.
+    fn sync(&self) -> (String, Vec<String>) {
+        put(&self.log, "");
+        let receipt = self.f.sync(&self.f.a);
+        let ranges = read(&self.log)
+            .lines()
+            .map(|line| {
+                line.split_whitespace()
+                    .filter_map(|arg| arg.strip_suffix("^{commit}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        (receipt, ranges)
+    }
+
+    /// Syncs A and requires the planted token to stop before origin.
+    fn refuses(&self, finding: &str) -> Vec<String> {
+        let refs = |root| self.f.git(root, &["for-each-ref", "refs/heads"]);
+        let before = refs(&self.f.origin);
+        let (receipt, ranges) = self.sync();
+        has(&receipt, finding);
+        absent(&receipt, &planted_token());
+        assert_eq!(refs(&self.f.origin), before);
+        ranges
+    }
+}
+
+fn planted_token() -> String {
+    ["ghp", "R8tq3LwVn5Xk2Jc9Hy7Pd4Mb6Fz1Sa0Gu3Ee"].join("_")
+}
+
+const FLAGGED_HISTORY: &str = "gitleaks flagged unpublished history";
+
+#[test]
+fn new_sync_scans_only_ranges_that_can_hold_commits() {
+    let f = Repo::new();
+    let scans = Scans::new(&f);
+    let base = f.remote();
+    let (receipt, ranges) = scans.sync();
+    has(&receipt, "dev up to date");
+    assert_eq!(ranges, [""; 0]);
+
+    // One edit: the candidate, then the outgoing commit.
+    f.write(&f.a, "text", "edited\n");
+    let (receipt, ranges) = scans.sync();
+    has_pushed(&receipt);
+    let first = f.remote();
+    let range = format!("{first} ^{base}");
+    assert_eq!(ranges, [range.clone(), format!("{range} ^{base}")]);
+
+    // Incoming commits only: local dev is an ancestor of what is published,
+    // but no published tip, so its range is still scanned.
+    f.git(&f.b, &["pull", "-q", "--ff-only", "origin", "dev"]);
+    let incoming = f.publish("remote", "from peer\n");
+    let (receipt, ranges) = scans.sync();
+    has(&receipt, "pulled dev +1");
+    assert_eq!(ranges, [format!("{first} ^{incoming} ^{base}")]);
+    assert_eq!(f.tip(&f.a), incoming);
+
+    // Diverged: the candidate, the outgoing commit and the merge.
+    let peer = f.publish("remote", "again from peer\n");
+    f.write(&f.a, "local", "to merge\n");
+    let (receipt, ranges) = scans.sync();
+    has_pushed(&receipt);
+    let merged = f.remote();
+    let local = f.git(&f.a, &["rev-parse", "dev^1"]);
+    assert_eq!(
+        ranges,
+        [
+            format!("{local} ^{incoming}"),
+            format!("{local} ^{peer} ^{base}"),
+            format!("{merged} ^{peer} ^{base} ^{local}"),
+        ]
+    );
+
+    let (receipt, ranges) = scans.sync();
+    has(&receipt, "dev up to date");
+    assert_eq!(ranges, [""; 0]);
+}
+
+#[test]
+fn new_planted_secret_is_refused_wherever_a_commit_can_leave() {
+    let token = format!("github_token = {:?}\n", planted_token());
+
+    // A new commit, alone and with incoming commits.
+    let f = Repo::new();
+    let scans = Scans::new(&f);
+    f.write(&f.a, "leak", &token);
+    let leaked = f.commit(&f.a, "Planted token");
+    assert_eq!(scans.refuses(FLAGGED_HISTORY).len(), 1);
+    f.publish("remote", "from peer\n");
+    assert_eq!(scans.refuses(FLAGGED_HISTORY).len(), 1);
+    assert_eq!(f.tip(&f.a), leaked);
+
+    // A merge whose resolution alone adds the token.
+    let f = Repo::new();
+    let scans = Scans::new(&f);
+    f.publish("remote", "from peer\n");
+    f.write(&f.a, "local", "ordinary\n");
+    f.commit(&f.a, "Local edit");
+    f.git(&f.a, &["fetch", "-q", "origin"]);
+    f.git(&f.a, &["merge", "-q", "--no-commit", "origin/dev"]);
+    f.write(&f.a, "leak", &token);
+    f.commit(&f.a, "Merge");
+    assert_eq!(scans.refuses(FLAGGED_HISTORY).len(), 1);
+
+    // A merge that sync makes itself.
+    let f = Repo::new();
+    let scans = Scans::new(&f);
+    f.publish("leak", &token);
+    f.write(&f.a, "local", "ordinary\n");
+    let ranges = scans.refuses("gitleaks flagged the merged configuration");
+    assert_eq!(ranges.len(), 3);
+
+    // A token already on origin's dev needs no scan until the remote is
+    // rewritten and local dev would publish it again.
+    let f = Repo::new();
+    let scans = Scans::new(&f);
+    let clean = f.remote();
+    f.write(&f.a, "leak", &token);
+    let leaked = f.commit(&f.a, "Planted token");
+    f.git(&f.a, &["push", "-q", "origin", "dev"]);
+    assert_eq!(scans.sync().1, [""; 0]);
+    f.git(&f.origin, &["update-ref", "refs/heads/dev", &clean]);
+    assert_eq!(
+        scans.refuses(FLAGGED_HISTORY),
+        [format!("{leaked} ^{clean} ^{clean}")]
+    );
+
+    // A first push publishes the whole history.
+    for branch in ["dev", "main"] {
+        let name = format!("refs/heads/{branch}");
+        f.git(&f.origin, &["update-ref", "-d", &name]);
+    }
+    assert_eq!(scans.refuses(FLAGGED_HISTORY), [leaked]);
+}
+
+#[test]
+fn new_sync_with_nothing_to_scan_requires_gitleaks_without_starting_it() {
+    let f = Repo::new();
+    let before = f.tip(&f.a);
+    let scanner = f.tools.join("gitleaks");
+    let started = f.scratch.join("scanner-started");
+    script(&scanner, &format!("touch {}\nexit 127", sh(&started)));
+    let mut sync = f.dots(&f.a, &["--plain", "sync", "--strict"]);
+    sync.env("PATH", f.scanner_fixture_path());
+    has(&dots_zero(&mut sync), "dev up to date");
+    assert!(!started.exists());
+
+    // Neither a missing scanner, a file that cannot run nor a mise shim
+    // without an installed tool lets a sync pass or apply incoming commits.
+    f.publish("remote", "from peer\n");
+    for state in ["missing", "not executable", "shim"] {
+        fs::remove_file(&scanner).ok();
+        match state {
+            "not executable" => put(&scanner, "#!/bin/sh\n"),
+            "shim" => symlink(&f.mise, &scanner).unwrap(),
+            _ => (),
+        }
+        let output = finish(&mut sync);
+        assert_eq!(output.status.code(), Some(1), "{state}: {output:?}");
+        has(&stdout(&output), "gitleaks not found");
+        assert_eq!(f.tip(&f.a), before, "{state}");
+        assert!(!f.a.join("remote").exists(), "{state}");
+    }
+}
+
 fn rejected_validation(f: &Repo, receipt: &str) {
     if f.oracle {
         has(receipt, "invalid");

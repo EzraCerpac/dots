@@ -1305,15 +1305,19 @@ fn cancellation_ends_a_conversation_and_its_process_group() {
     let fixture = tempfile::tempdir().unwrap();
     let ctx = fixture_context(fixture.path(), false);
     let supervisor = Supervisor::new(&ctx, Mode::Direct);
-    let command = shell("trap '' INT TERM; sleep 60 & echo $!; wait; wait", &[]);
+    let heartbeat = fixture.path().join("heartbeat");
+    let command = shell(
+        r#"trap '' INT TERM
+            (i=0; while [ "$i" -lt 1500 ]; do printf . >> "$1"; sleep .02; i=$((i + 1)); done) &
+            while [ ! -s "$1" ]; do sleep .02; done
+            printf r; wait; wait"#,
+        &[&heartbeat],
+    );
     let mut conversation = supervisor.converse(command).unwrap();
-    let mut pid = Vec::new();
-    while pid.last() != Some(&b'\n') {
-        let mut byte = [0];
-        conversation.read_exact(&mut byte).unwrap();
-        pid.push(byte[0]);
-    }
-    let pid: libc::pid_t = String::from_utf8(pid).unwrap().trim().parse().unwrap();
+    conversation.read_exact(&mut [0]).unwrap();
+    let beats = || fs::metadata(&heartbeat).unwrap().len();
+    let started = beats();
+    assert!(wait_until(|| beats() > started));
     std::thread::scope(|scope| {
         scope.spawn(|| {
             std::thread::sleep(Duration::from_millis(100));
@@ -1324,7 +1328,12 @@ fn cancellation_ends_a_conversation_and_its_process_group() {
     });
     assert!(conversation.write_all(b"x").is_err());
     drop(conversation);
-    assert!(wait_until(|| unsafe { libc::kill(pid, 0) } == -1));
+    // An orphan can stay a zombie, but a zombie cannot write a heartbeat.
+    assert!(wait_until(|| {
+        let before = beats();
+        std::thread::sleep(Duration::from_millis(200));
+        beats() == before
+    }));
     assert!(supervisor.complete(None, 0, || {}).cancelled);
 }
 

@@ -8,7 +8,7 @@ mod remote;
 mod snapshot;
 pub(crate) mod source;
 pub(crate) mod status;
-mod validation;
+pub(crate) mod validation;
 
 pub(crate) use remote::Rewrites;
 

@@ -2320,6 +2320,69 @@ fn new_restore_refuses_the_inner_symlink_mode_at_a_missing_target() {
     assert!(!fixture.store().exists());
 }
 
+/// Seed a remote with this many tracked files and enroll a second machine.
+fn restore_files(count: usize) -> (Fixture, Fixture, PathBuf) {
+    let seed = Fixture::new();
+    let remote = seed.world.bare_remote("private.git");
+    let (key, public) = seed.key("recovery");
+    let url = format!("file://{}", remote.display());
+    let fixture = Fixture::new();
+    for machine in [&seed, &fixture] {
+        machine.configure(&url, &url, &key, std::slice::from_ref(&public));
+        let config = machine.world.root().join("config.toml");
+        let mut contents = fs::read_to_string(&config).unwrap();
+        for index in 1..count {
+            contents.push_str(&format!(
+                "\"~/app/extra-{index}\" = {{ mode = \"track\", encrypt = true, variants = [{{ profile = \"{BRANCH}\" }}] }}\n"
+            ));
+        }
+        fs::write(config, contents).unwrap();
+    }
+    for index in 1..count {
+        let extra = seed.world.home().join(format!("app/extra-{index}"));
+        fs::write(&extra, format!("extra {index}\n")).unwrap();
+        fs::set_permissions(extra, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    seed.seed(&remote, FIRST);
+    (seed, fixture, remote)
+}
+
+#[test]
+fn new_restore_starts_no_more_git_processes_for_more_files() {
+    let git_processes = |count: usize| {
+        let (_seed, fixture, remote) = restore_files(count);
+        let calls = fixture.world.home().join("git-calls");
+        fixture.script(
+            "git",
+            "#!/bin/sh\necho \"$PPID\" >> \"$FIXTURE_CALLS\"\nexec \"$FIXTURE_GIT\" \"$@\"\n",
+        );
+        let child = fixture
+            .dots(&["restore"], &remote)
+            .env("FIXTURE_CALLS", &calls)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Count only what dots starts itself; mise runs Git too.
+        let dots = child.id().to_string();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", messages(&output));
+        assert_eq!(fs::read(fixture.active()).unwrap(), FIRST);
+        for index in 1..count {
+            let extra = fixture.world.home().join(format!("app/extra-{index}"));
+            assert_eq!(
+                fs::read_to_string(extra).unwrap(),
+                format!("extra {index}\n")
+            );
+        }
+        let calls = fs::read_to_string(calls).unwrap();
+        calls.lines().filter(|parent| *parent == dots).count()
+    };
+    let one = git_processes(1);
+    assert!(one > 0);
+    assert_eq!(git_processes(4), one);
+}
+
 #[test]
 fn new_pending_restore_rejects_a_different_configuration_store_or_seed() {
     let seed = Fixture::new();

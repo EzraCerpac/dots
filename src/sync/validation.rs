@@ -462,9 +462,16 @@ fn blob_header(data: &mut &[u8], id: &str) -> io::Result<usize> {
 }
 
 fn take_blob<'a>(data: &mut &'a [u8], id: &str, size: usize) -> io::Result<&'a [u8]> {
-    if blob_header(data, id)? != size {
+    let bytes = next_blob(data, id)?;
+    if bytes.len() != size {
         return Err(invalid("Git blob size changed"));
     }
+    Ok(bytes)
+}
+
+/// Take the next `cat-file --batch` record, which must be the blob `id`.
+pub(crate) fn next_blob<'a>(data: &mut &'a [u8], id: &str) -> io::Result<&'a [u8]> {
+    let size = blob_header(data, id)?;
     let (bytes, rest) = data
         .split_at_checked(size)
         .ok_or_else(|| invalid("truncated Git blob"))?;

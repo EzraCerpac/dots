@@ -919,10 +919,8 @@ When `dots` comes from mise, a release binary or Cargo, or runs in a Homebrew sh
 Fish and Zsh then load the script when a `dots` command is first completed, so it adds nothing to their startup.
 Bash loads it at startup, where `MISE_OFFLINE=1` keeps a mise shim from waiting for the network.
 
-When loaded through a mise shim, completions can reuse the selected executable in the directory where the script was loaded.
-In other directories they ask the launcher on PATH for each completion, so project pins take effect.
-Returning to the original directory restores the shortcut if the launcher is unchanged and the executable still exists.
-Reload completions after changing a pin or mise environment in place.
+When `dots` is a mise shim, the script asks the installation that mise selected when it loaded, for as long as that is installed and `PATH` still leads to the same shim.
+A project that pins another `dots` release therefore gets the suggestions of the first; the command itself still runs the pinned release.
 
 For a Bash login shell, the login profile either sources `~/.bashrc` or contains the loader itself.
 From then on, every new shell completes with the active release.

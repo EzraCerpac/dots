@@ -1,9 +1,8 @@
 # Load with: dots completions fish | source
 
 # The program behind a mise shim, or empty. The shim starts mise on every Tab, so
-# reuse its selection only in the load directory with the same launcher.
+# skip it while PATH still selects the dots it selected when this was loaded.
 set -g __dots_direct @DIRECT@
-set -g __dots_pwd "$PWD"
 set -g __dots_launcher (test -n "$__dots_direct"; and command -s dots)
 
 function __dots_query
@@ -15,7 +14,7 @@ function __dots_query
     set -l source (commandline -pc | string collect)
 
     set -l bin dots
-    if test "$PWD" = "$__dots_pwd"; and test -x "$__dots_direct"
+    if test -x "$__dots_direct"
         set -l launcher (command -s dots)
         test "$launcher" = "$__dots_launcher"; and set bin $__dots_direct
     end

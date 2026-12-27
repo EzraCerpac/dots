@@ -632,11 +632,7 @@ fn new_completion_skips_a_mise_shim_only_while_path_selects_it() {
     };
     logged(
         &shim,
-        r#"if [ "$PWD" = "$PROJECT" ]; then
-    printf 'uninstall-project\n'
-    exit 0
-fi
-[ ! -x "$INSTALLS/latest/dots" ] || exec "$INSTALLS/latest/dots" "$@"
+        r#"[ ! -x "$INSTALLS/latest/dots" ] || exec "$INSTALLS/latest/dots" "$@"
 exec "$DOTS_TEST_BINARY" "$@""#,
     );
     logged(
@@ -649,15 +645,10 @@ exec "$DOTS_TEST_BINARY" "$@""#,
             .chain(std::env::split_paths(&world.path)),
     )
     .unwrap();
-    let project = world.cwd().join("project");
-    fs::create_dir(&project).unwrap();
-    // Switch versions behind the same shim, return, then test pruning and
-    // restoration before checking the fallback
+    // One Tab each: as loaded, with the version pruned, with it back, and
     // after another dots comes first on PATH.
     let steps = r#"
 tab
-cd "$PROJECT"; tab; tab
-cd ..; tab
 mv "$INSTALLS/latest" "$INSTALLS/gone"; tab
 mv "$INSTALLS/gone" "$INSTALLS/latest"; tab
 "#;
@@ -697,7 +688,6 @@ mv "$INSTALLS/gone" "$INSTALLS/latest"; tab
                 .env("DOTS_ROOT", root)
                 .env("MISE_CONFIG_DIR", &world.root)
                 .env("INSTALLS", &installs)
-                .env("PROJECT", &project)
                 .env("LOG", &log)
                 .env("DOTS_TEST_BINARY", world.world.dots().get_program())
                 .args(flags)
@@ -707,7 +697,7 @@ mv "$INSTALLS/gone" "$INSTALLS/latest"; tab
             assert_success(&output);
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
-                "uninstall\nuninstall-project\nuninstall-project\nuninstall\nuninstall\nuninstall\nuninstall\n",
+                "uninstall\n".repeat(4),
                 "{shell}: {output:?}"
             );
             let calls = fs::read_to_string(&log).unwrap();
@@ -715,9 +705,9 @@ mv "$INSTALLS/gone" "$INSTALLS/latest"; tab
             assert_eq!(calls.lines().count(), queries + 1, "{shell}: {calls}");
             queries
         };
-        assert_eq!(run(&world.root), 4, "{shell}");
+        assert_eq!(run(&world.root), 2, "{shell}");
         // DOTS_ROOT may come from mise's environment, which only the shim has.
-        assert_eq!(run(world.cwd()), 7, "{shell}");
+        assert_eq!(run(world.cwd()), 4, "{shell}");
     }
     assert!(!world.cwd().join("mise-called").exists());
 }

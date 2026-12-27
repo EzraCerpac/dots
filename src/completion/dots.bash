@@ -1,9 +1,8 @@
 # Load with: eval "$(dots completions bash)"
 
 # The program behind a mise shim, or empty. The shim starts mise on every Tab, so
-# reuse its selection only in the load directory with the same launcher.
+# skip it while PATH still selects the dots it selected when this was loaded.
 _dots_direct=@DIRECT@
-_dots_pwd=$PWD
 
 # Set the named variable to the dots on PATH, without starting a process.
 _dots_find() {
@@ -119,7 +118,7 @@ _dots_complete() {
 
     COMPREPLY=()
     local bin=dots launcher
-    if [[ $PWD == "$_dots_pwd" && -x $_dots_direct ]]; then
+    if [[ -x $_dots_direct ]]; then
         _dots_find launcher
         if [[ $launcher == "$_dots_launcher" ]]; then bin=$_dots_direct; fi
     fi

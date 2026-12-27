@@ -689,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn download_can_outlast_the_timeout_while_data_arrives_but_not_stall() {
+    fn download_allows_progress_but_rejects_dropped_and_stalled_connections() {
         const TIMEOUT: Duration = Duration::from_secs(2);
         const CHUNK: usize = 64 * 1024;
 
@@ -716,15 +716,14 @@ mod tests {
         asset.browser_download_url =
             "https://github.com/owner/tool/releases/download/v1/tool.zip".to_owned();
 
-        // The first response takes 3 seconds; the second stops after one chunk.
+        // Complete slowly, disconnect early, then leave a partial response open.
         std::thread::spawn(move || {
-            let mut open = Vec::new();
-            for chunks in [6, 1] {
+            for (chunks, stall) in [(6, false), (1, false), (1, true)] {
                 let (mut stream, _) = server.accept().unwrap();
                 let _ = stream.read(&mut [0; 4096]).unwrap();
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                     6 * CHUNK
                 )
                 .unwrap();
@@ -732,9 +731,10 @@ mod tests {
                     std::thread::sleep(TIMEOUT / 4);
                     stream.write_all(&[7; CHUNK]).unwrap();
                 }
-                open.push(stream);
+                if stall {
+                    std::thread::sleep(TIMEOUT * 3);
+                }
             }
-            std::thread::park();
         });
 
         let fixture = tempfile::tempdir().unwrap();
@@ -744,8 +744,12 @@ mod tests {
         let file = client.download("owner/tool", &release.assets[0], &run);
         assert!(started.elapsed() > TIMEOUT);
         assert_eq!(file.unwrap().metadata().unwrap().len(), 6 * CHUNK as u64);
+        let dropped = client.download("owner/tool", &release.assets[0], &run);
+        assert_eq!(dropped.unwrap_err().status, 1);
+        let started = Instant::now();
         let stalled = client.download("owner/tool", &release.assets[0], &run);
         assert_eq!(stalled.unwrap_err().status, 1);
+        assert!(started.elapsed() < TIMEOUT * 3);
     }
 
     #[test]

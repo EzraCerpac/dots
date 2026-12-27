@@ -716,43 +716,73 @@ fn unchanged_copies_do_not_add_git_processes() {
 }
 
 #[test]
-fn failing_filter_stops_the_sync_and_keeps_both_copies() {
-    let (fixture, ctx) =
-        shared_mise_fixture("[dotfiles]\n'~/copied' = { mode = 'copy', source = 'source' }\n");
+fn a_broken_required_filter_stops_the_sync_before_any_commit() {
+    let rule = "source filter=fx\ntree/* filter=fx\n";
+    broken_required_filter(&[
+        (rule, "shared\n", "shared\n"),
+        (rule, "edited\n", "shared\n"),
+        (rule, "shared\n", "edited\n"),
+    ]);
+}
+
+#[test]
+fn removing_a_broken_filter_rule_does_not_publish_the_repair() {
+    broken_required_filter(&[
+        ("", "shared\n", "shared\n"),
+        ("tree/* filter=fx\n", "shared\n", "shared\n"),
+    ]);
+}
+
+/// Each case gives the attribute rules and the contents of both deployed copies.
+fn broken_required_filter(cases: &[(&str, &str, &str)]) {
+    let (fixture, ctx) = shared_mise_fixture(
+        "[dotfiles]\n'~/copied' = { mode = 'copy', source = 'source' }\n'~/tree' = { mode = 'copy', source = 'tree' }\n",
+    );
     let git = Git::new(&ctx, ctx.root.path());
-    let source = git.root().join("source");
-    let copied = fixture.path().join("home/copied");
-    fs::write(git.root().join(".gitattributes"), "source filter=fx\n").unwrap();
-    fs::write(&source, "shared\n").unwrap();
-    git.get(["config", "filter.fx.smudge", "cat"]).unwrap();
-    git.get(["config", "filter.fx.required", "true"]).unwrap();
-    git.get(["config", "filter.fx.clean", "cat"]).unwrap();
+    let root = git.root();
+    let home = fixture.path().join("home");
+    let rule = "source filter=fx\ntree/* filter=fx\n";
+    fs::create_dir(root.join("tree")).unwrap();
+    fs::write(root.join(".gitattributes"), rule).unwrap();
+    for source in ["source", "tree/leaf"] {
+        fs::write(root.join(source), "shared\n").unwrap();
+    }
+    for (key, value) in [("smudge", "cat"), ("clean", "cat"), ("required", "true")] {
+        git.get(["config", &format!("filter.fx.{key}"), value])
+            .unwrap();
+    }
     git.get(["add", "."]).unwrap();
-    fixture_commit(&git, "filtered source fixture");
+    let before = fixture_commit(&git, "filtered source fixture");
     let receipt = shared_mise_sync(&ctx);
     assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
 
     git.get(["config", "filter.fx.smudge", "exit 3"]).unwrap();
-    for (deployed, diagnostic) in [
-        ("shared\n", "Merged configuration failed validation"),
-        ("edited\n", "Could not inspect deployed copies"),
-    ] {
-        fs::write(&copied, deployed).unwrap();
+    fs::write(root.join("unrelated"), "local edit\n").unwrap();
+    for &(rules, copied, leaf) in cases {
+        fs::write(root.join(".gitattributes"), rules).unwrap();
+        fs::write(home.join("copied"), copied).unwrap();
+        fs::write(home.join("tree/leaf"), leaf).unwrap();
         let receipt = shared_mise_sync(&ctx);
         assert!(
-            matches!(receipt.issues.as_slice(), [issue] if issue.diagnostic.contains(diagnostic)),
-            "{:?}",
+            matches!(receipt.issues.as_slice(), [issue]
+                if issue.diagnostic.contains("Could not inspect deployed copies")),
+            "{rules:?}: {:?}",
             receipt.issues
         );
-        assert!(receipt.shared.is_empty());
-        assert_eq!(fs::read_to_string(&source).unwrap(), "shared\n");
-        assert_eq!(fs::read_to_string(&copied).unwrap(), deployed);
+        assert!(receipt.saved.is_empty() && receipt.shared.is_empty());
+        assert_eq!(git.id(["rev-parse", "HEAD"]).unwrap(), before);
+        for source in ["source", "tree/leaf"] {
+            assert_eq!(fs::read_to_string(root.join(source)).unwrap(), "shared\n");
+        }
+        assert_eq!(fs::read_to_string(home.join("copied")).unwrap(), copied);
+        assert_eq!(fs::read_to_string(home.join("tree/leaf")).unwrap(), leaf);
     }
 
     git.get(["config", "filter.fx.smudge", "cat"]).unwrap();
     let receipt = shared_mise_sync(&ctx);
     assert!(receipt.issues.is_empty(), "{:?}", receipt.issues);
-    assert_eq!(fs::read_to_string(&source).unwrap(), "edited\n");
+    let (_, _, leaf) = cases.last().unwrap();
+    assert_eq!(&fs::read_to_string(root.join("tree/leaf")).unwrap(), leaf);
 }
 
 #[test]

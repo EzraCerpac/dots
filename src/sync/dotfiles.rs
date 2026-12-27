@@ -285,6 +285,8 @@ pub(super) struct Copies {
     adopted_directory_leaves: BTreeMap<PathBuf, PathBuf>,
     written: BTreeSet<PathBuf>,
     deployments: BTreeMap<PathBuf, NativeDeployment>,
+    /// Sources Git checks out unchanged, by the revision that says so.
+    unconverted: BTreeMap<String, BTreeSet<PathBuf>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -435,6 +437,39 @@ impl Copies {
             })
     }
 
+    /// Read the common version of a source that Git converts. A broken filter
+    /// must stop the sync here even when a recorded digest could decide.
+    fn converted_source(
+        &mut self,
+        git: &Git<'_>,
+        revision: &str,
+        tree: &Tree,
+        target: &Path,
+    ) -> io::Result<Option<Image>> {
+        let Some(known) = self.state.known.get(target) else {
+            return Ok(None);
+        };
+        if known.entry.is_none() {
+            return Ok(None);
+        }
+        let at = known.revision.as_deref().unwrap_or(revision);
+        if !self.unconverted.contains_key(at) {
+            let recorded = self.state.known.values();
+            let sources = recorded
+                .filter(|known| known.entry.is_some())
+                .map(|known| &known.source)
+                .chain(tree.keys())
+                .cloned()
+                .collect();
+            let unconverted = git.unconverted(at, sources)?;
+            self.unconverted.insert(at.to_owned(), unconverted);
+        }
+        if self.unconverted[at].contains(&known.source) {
+            return Ok(None);
+        }
+        known.source_image(git, revision).map(Some)
+    }
+
     fn pending_capture(&self, target: &Path) -> bool {
         self.state
             .captured
@@ -569,6 +604,7 @@ impl Copies {
                 if run.cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
+                let converted = self.converted_source(git, revision, base, &path)?;
                 let (deployed, inode) = match filesystem.read_observed(fs_relative(&path)?) {
                     Ok((image @ Image::Regular { .. }, Some(inode))) => (image, inode),
                     Ok((Image::Absent, _)) => continue,
@@ -623,7 +659,10 @@ impl Copies {
                 }
                 // Filters can answer differently each time. Both comparisons
                 // below need the same common version, so read it only once.
-                let common = record.source_image(git, revision)?;
+                let common = match converted {
+                    Some(common) => common,
+                    None => record.source_image(git, revision)?,
+                };
                 if matches.is_none() && same_copy(&deployed, &common, expected_mode) {
                     continue;
                 }
@@ -1338,6 +1377,7 @@ impl Copies {
             if run.cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
+            let converted = self.converted_source(git, validated.revision(), tree, &path)?;
             let known = self.state.known.get(&path);
             if let (
                 Image::Regular {
@@ -1411,11 +1451,13 @@ impl Copies {
                         (native.is_none() || known.deployed.is_some() || mode.is_some())
                             && match known.matches_digest(&current, mode, native) {
                                 Some(matches) => matches,
-                                None => same_copy(
-                                    &current,
-                                    &known.source_image(git, validated.revision())?,
-                                    mode,
-                                ),
+                                None => {
+                                    let base = match converted {
+                                        Some(base) => base,
+                                        None => known.source_image(git, validated.revision())?,
+                                    };
+                                    same_copy(&current, &base, mode)
+                                }
                             }
                     }
                     (Image::Regular { .. }, None) => {

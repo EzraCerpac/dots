@@ -3258,7 +3258,7 @@ impl<'a> Machine<'a> {
         dots_zero(&mut self.dots(&["--verbose", "sync"]))
     }
 
-    /// Sync, and name each target that got a native apply of its own.
+    /// Sync, and list the targets of each native apply.
     fn sync_applies(&self) -> Vec<String> {
         let calls = self.state.join("applies");
         let wrapper = self.state.join("mise-applies");
@@ -3266,7 +3266,7 @@ impl<'a> Machine<'a> {
         script(
             &wrapper,
             &format!(
-                "case \"$*\" in *' dotfiles apply --yes -- '*) for target; do :; done; echo \"$target\" >> {calls};; esac\nexec {mise} \"$@\"",
+                "case \"$*\" in *' dotfiles apply --yes -- '*) echo \"${{*##* -- }}\" >> {calls};; esac\nexec {mise} \"$@\"",
                 calls = sh(&calls),
                 mise = sh(&self.mise),
             ),
@@ -3338,8 +3338,9 @@ sync_case!(active new_shared_sync_saves_encrypted_history_before_push, || {
     machine.source(
         "config.toml",
         format!(
-            "{}\n[dotfiles]\n\"~/.fixture-state\" = {{ mode = \"track\", encrypt = true }}\n",
-            f.config
+            "{}\n[dotfiles]\n\"~/.fixture-state\" = {{ mode = \"track\", encrypt = true }}\n{}",
+            f.config,
+            link(".fixture-link", "public")
         ),
     );
     machine.source(
@@ -3391,9 +3392,31 @@ sync_case!(active new_shared_sync_saves_encrypted_history_before_push, || {
     );
     assert_eq!(read(&machine.home.join(".fixture-state")), content);
     assert_eq!(mode(&machine.home.join(".fixture-state")), 0o600);
+
+    // A tracked file that changes after sync's own checkpoint, here during the
+    // push, is saved by the dotfile apply that follows.
+    let state = machine.home.join(".fixture-state");
+    f.hook(
+        &f.a,
+        "pre-push",
+        &format!("echo 'changed during the push' > {}", sh(&state)),
+    );
+    machine.source("public", "second public edit\n");
+    machine.sync();
+    assert_eq!(read(&state), "changed during the push\n");
+    let mut status = f.world.tool(&machine.mise);
+    machine.isolate(&mut status);
+    let status = success(
+        status
+            .current_dir(&f.a)
+            .args(["bootstrap", "dotfiles", "status", "--json"]),
+    );
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["history"]["unsaved"], serde_json::json!([]));
+
     assert_eq!(f.git(&history_remote, &["for-each-ref"]), "");
     assert_eq!(f.remote(), f.tip(&f.a));
-    assert_eq!(f.blob("dev", "public"), "public fixture edit");
+    assert_eq!(f.blob("dev", "public"), "second public edit");
     let public =
         finish(
             f.git_command(&f.origin)
@@ -3837,63 +3860,147 @@ copies_case!(
     }
 );
 
+fn link(name: &str, source: &str) -> String {
+    format!("\"~/{name}\" = {{ source = {source:?}, mode = \"symlink\" }}\n")
+}
+
 copies_case!(
-    active new_native_apply_is_skipped_only_for_links_already_in_place,
+    active new_links_already_in_place_share_one_native_apply,
     false,
     |_f, a, _b, config| {
-        let grouped = format!(
-            "{config}\n[dotfile_groups.fixture]\nroot = \"package\"\ntarget = \"~/.grouped\"\nmode = \"symlink\"\n\n[settings.dotfiles]\nroot = {:?}\n",
-            a.root.to_str().unwrap()
-        );
-        a.source("package/leaf", "leaf\n");
-        a.source("config.toml", &grouped);
+        let links = [".b", ".d", ".e", ".z"].map(|name| link(name, "link.txt"));
+        a.source("config.toml", config + &links.concat());
         a.sync();
-        // Applying a group's link also records that the group owns it.
-        assert_eq!(a.sync_applies(), ["~/.grouped", "~/.rendered"]);
-
-        a.source("link.txt", "linked again\n");
-        assert_eq!(a.sync_applies(), ["~/.grouped", "~/.rendered"]);
-        let linked = a.home.join(".linked");
-        assert_eq!(read(&linked), "linked again\n");
-
-        fs::remove_file(&linked).unwrap();
-        assert_eq!(a.sync_applies(), ["~/.grouped", "~/.linked", "~/.rendered"]);
-        assert!(fs::read_link(&linked).unwrap().is_absolute());
-
-        a.source(
-            "config.toml",
-            grouped.replace("\"link.txt\",", "\"link.txt\", relative = true,"),
+        // The current copy ~/.copied does not split the links around it. The
+        // template may write, so the link after it waits for its turn.
+        assert_eq!(
+            a.sync_applies(),
+            ["~/.b ~/.d ~/.e ~/.linked", "~/.rendered", "~/.z"]
         );
-        assert_eq!(a.sync_applies(), ["~/.grouped", "~/.linked", "~/.rendered"]);
-        assert!(fs::read_link(&linked).unwrap().is_relative());
-        assert_eq!(read(&linked), "linked again\n");
+        fs::remove_file(a.home.join(".d")).unwrap();
+        assert_eq!(
+            a.sync_applies(),
+            ["~/.b", "~/.d", "~/.e ~/.linked", "~/.rendered", "~/.z"]
+        );
+        assert_eq!(read(&a.home.join(".d")), "linked\n");
     }
 );
+
+/// Sync `links` into place, then sync again after adding `earlier`, which this
+/// second sync writes before it reaches the links.
+fn sync_links_after(a: &Machine<'_>, config: &str, links: &str, earlier: &str) -> String {
+    a.source("config.toml", format!("{config}{links}"));
+    let receipt = a.sync();
+    absent(&receipt, "rerun dots sync");
+    a.source("config.toml", format!("{config}{earlier}{links}"));
+    a.sync()
+}
+
+/// A template that is `then` once `sync_links_after` has written `MARKER`.
+const MARKER: &str = "\"~/.0\" = { content = \"\" }\n";
+fn once_marked(a: &Machine<'_>, then: &str, before: &str) -> String {
+    let marker = a.home.join(".0");
+    format!(
+        "{{% if '{}' is exists %}}{then}{{% else %}}{before}{{% endif %}}",
+        marker.display()
+    )
+}
 
 copies_case!(
     active new_link_follows_a_root_that_an_earlier_target_changes,
     false,
     |_f, a, _b, config| {
-        let marker = a.home.join(".marker");
-        let declare = |entries: &str| {
-            a.source(
-                "config.toml",
-                format!(
-                    "{config}{entries}\n[settings.dotfiles]\nroot = \"{{{{ mise_config_dir }}}}/{{% if '{}' is exists %}}secondary{{% else %}}primary{{% endif %}}\"\n",
-                    marker.display()
-                ),
-            );
-            a.sync()
-        };
         a.source("primary/.implied", "primary\n");
         a.source("secondary/.implied", "secondary\n");
-        declare("\"~/.implied\" = { mode = \"symlink\" }\n");
-        assert_eq!(read(&a.home.join(".implied")), "primary\n");
-        let receipt = declare(
-            "\"~/.implied\" = { mode = \"symlink\", depends = [\"~/.marker\"] }\n\"~/.marker\" = { content = \"\" }\n",
+        let links = format!(
+            "\"~/.implied\" = {{ mode = \"symlink\" }}\n[settings.dotfiles]\nroot = \"{{{{ mise_config_dir }}}}/{}\"\n",
+            once_marked(&a, "secondary", "primary")
         );
-        assert!(marker.exists(), "{receipt}");
+        sync_links_after(&a, &config, &links, MARKER);
         assert_eq!(read(&a.home.join(".implied")), "secondary\n");
+    }
+);
+
+copies_case!(
+    active new_link_follows_an_entry_that_starts_competing_for_its_target,
+    false,
+    |_f, a, _b, config| {
+        a.source("other.txt", "other\n");
+        let home = a.home.display();
+        let target = once_marked(&a, &format!("{home}/.a"), &format!("{home}/.x"));
+        let links = link(".a", "link.txt")
+            + &format!(
+                "\"~/.x\" = {{ source = \"other.txt\", mode = \"symlink\", variants = [{{ target = \"{target}\" }}] }}\n"
+            );
+        sync_links_after(&a, &config, &links, MARKER);
+        assert_eq!(read(&a.home.join(".a")), "other\n");
+    }
+);
+
+copies_case!(
+    active new_link_whose_glob_gains_a_match_is_reported,
+    false,
+    |_f, a, _b, config| {
+        a.source("glob/one", "one\n");
+        let second = a.root.join("glob/two");
+        let receipt = sync_links_after(
+            &a,
+            &config,
+            &link(".glob", "glob/*"),
+            &format!("{second:?} = {{ content = \"two\" }}\n"),
+        );
+        assert!(second.exists(), "{receipt}");
+        has(&receipt, "mise dotfile apply failed");
+    }
+);
+
+copies_case!(
+    active new_link_whose_declared_target_moves_is_reported,
+    false,
+    |_f, a, _b, config| {
+        let home = a.home.display();
+        let target = once_marked(&a, &format!("{home}/.moved"), &format!("{home}/.a"));
+        let links = format!(
+            "[dotfiles.\"~/.a\"]\nsource = \"link.txt\"\nmode = \"symlink\"\n[[dotfiles.\"~/.a\".variants]]\ntarget = \"{target}\"\n"
+        );
+        has(
+            &sync_links_after(&a, &config, &links, MARKER),
+            "mise dotfile apply failed",
+        );
+    }
+);
+
+copies_case!(
+    active new_merge_edit_of_a_link_already_in_place_is_applied,
+    false,
+    |_f, a, _b, config| {
+        a.target("app.toml", "x = 1\n");
+        let source = a.home.join("app.toml");
+        let source = source.to_str().unwrap();
+        let edit = format!("\"~/.app.toml/keys\" = {{ source = {source:?}, merge = true }}\n");
+        sync_links_after(&a, &config, &link(".app.toml", source), &edit);
+        // Mise replaces a link to the merge source with a copy it can edit.
+        let deployed = a.home.join(".app.toml");
+        assert!(fs::read_link(&deployed).is_err());
+        assert_eq!(read(&deployed), "x = 1\n");
+    }
+);
+
+copies_case!(
+    active new_link_follows_configuration_that_this_sync_deploys,
+    false,
+    |_f, a, _b, config| {
+        a.target("one", "one\n");
+        a.target("two", "two\n");
+        a.source(
+            "conf.d/10-links.toml",
+            format!("[dotfiles]\n{}", link(".z", "~/one")),
+        );
+        a.source("late.toml", format!("[dotfiles]\n{}", link(".z", "~/two")));
+        let late = a.root.join("conf.d/20-late.toml");
+        let deploy = format!("{late:?} = {{ source = \"late.toml\", mode = \"template\" }}\n");
+        sync_links_after(&a, &config, &link(".y", "link.txt"), &deploy);
+        assert_eq!(read(&a.home.join(".z")), "two\n");
     }
 );
 

@@ -21,7 +21,7 @@ struct Status {
     files: Vec<Target>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 struct Target {
     target: PathBuf,
     source: Option<PathBuf>,
@@ -30,9 +30,6 @@ struct Target {
     permissions: Option<String>,
     #[serde(default)]
     omitted: usize,
-    /// What mise found at the target, not part of its declaration.
-    #[serde(default)]
-    state: String,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq)]
@@ -950,6 +947,10 @@ impl Copies {
             .filter(|target| target.effective_source().is_some_and(Path::is_dir))
             .filter_map(|target| absolute_target(run, &target.target).ok())
             .collect::<Vec<_>>();
+        // Links already in place wait here to share one mise process. It runs
+        // before anything that may write or that depends on one of them, so
+        // that mise still sees every target in its turn.
+        let mut waiting = Vec::new();
         while !jobs.is_empty() {
             if run.cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -972,6 +973,26 @@ impl Copies {
             };
             let (target, resolved, depends) = jobs.remove(&path).expect("job was present");
             let waiting_for = dependencies(&depends, &path);
+            let former_directory_leaf = directory_copies.iter().any(|directory| {
+                path.starts_with(directory)
+                    && directory != &path
+                    && self.state.known.keys().any(|leaf| {
+                        leaf.starts_with(directory)
+                            && (leaf.starts_with(&path) || path.starts_with(leaf))
+                    })
+            });
+            let settled = !former_directory_leaf && in_place(&filesystem, &path, target);
+            if !settled || waiting.iter().any(|(path, _)| waiting_for.contains(path)) {
+                self.apply_native(
+                    run,
+                    git,
+                    selectors,
+                    reload.as_ref(),
+                    &mut waiting,
+                    &mut results,
+                    receipt,
+                )?;
+            }
             if waiting_for
                 .iter()
                 .any(|dep| results.get(dep) == Some(&false))
@@ -985,15 +1006,8 @@ impl Copies {
                 results.insert(path, false);
                 continue;
             }
-            let former_directory_leaf = directory_copies.iter().any(|directory| {
-                path.starts_with(directory)
-                    && directory != &path
-                    && self.state.known.keys().any(|leaf| {
-                        leaf.starts_with(directory)
-                            && (leaf.starts_with(&path) || path.starts_with(leaf))
-                    })
-            });
-            let changed_now = if target.mode == "copy" || former_directory_leaf {
+            let guarded = target.mode == "copy" || former_directory_leaf;
+            let changed_now = if guarded {
                 self.apply_guarded(
                     run,
                     git,
@@ -1011,21 +1025,33 @@ impl Copies {
                     former_directory_leaf,
                 )
             } else {
-                self.apply_native(
-                    run,
+                self.check_native(
                     git,
                     validated,
                     tree,
                     &path,
                     target,
-                    &resolved,
                     &filesystem,
                     &observed,
                     &sealed_sources,
-                    reload.as_ref(),
                     receipt,
                 )
             };
+            if !guarded && matches!(changed_now, Ok(true)) {
+                waiting.push((path, target));
+                if !settled {
+                    self.apply_native(
+                        run,
+                        git,
+                        selectors,
+                        reload.as_ref(),
+                        &mut waiting,
+                        &mut results,
+                        receipt,
+                    )?;
+                }
+                continue;
+            }
             results.insert(path.clone(), matches!(changed_now, Ok(true)));
             if changed_now.is_err() {
                 path_issue(
@@ -1039,6 +1065,15 @@ impl Copies {
                 }
             }
         }
+        self.apply_native(
+            run,
+            git,
+            selectors,
+            reload.as_ref(),
+            &mut waiting,
+            &mut results,
+            receipt,
+        )?;
         self.persist(git_dir)?;
         self.written
             .extend(self.state.recovered_writes.iter().cloned());
@@ -1082,19 +1117,16 @@ impl Copies {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_native(
-        &mut self,
-        run: &Run<'_>,
+    fn check_native(
+        &self,
         git: &Git<'_>,
         validated: &Validated,
         tree: &Tree,
         path: &Path,
         target: &Target,
-        resolved: &Resolved<'_>,
         filesystem: &Dir,
         observed: &BTreeMap<PathBuf, Image>,
         sealed_sources: &BTreeSet<PathBuf>,
-        reload: Option<&ReloadQueue>,
         receipt: &mut Receipt,
     ) -> io::Result<bool> {
         if let Some(source) = target.effective_source() {
@@ -1149,55 +1181,71 @@ impl Copies {
             return Ok(false);
         }
         validated.check_overlay_locals()?;
-        // Skip the one apply that cannot change anything: an ungrouped link
-        // that names its source exactly, while that source exists. Status
-        // rules out a declaration that wants a relative link instead. Other
-        // modes, and groups, render, record or clean up what it cannot show.
-        let linked = target.mode == "symlink"
-            && target.state == "applied"
-            && resolved.group.is_none()
-            && resolved
-                .definition
-                .is_some_and(|(_, item)| fixed_source(item))
-            && target
-                .effective_source()
-                .is_some_and(|source| current == Image::Link(source.into()) && source.exists());
-        if !linked {
-            let mut command = validation::command(
-                run,
-                git.root(),
-                [
-                    "bootstrap",
-                    "dotfiles",
-                    "apply",
-                    "--yes",
-                    "--",
-                    utf8(&target.target)?,
-                ],
-                false,
-            )?;
+        Ok(true)
+    }
+
+    /// Apply checked targets in one mise process. Unless that did for each of
+    /// them what its own process would have done, each then gets its own, so
+    /// the receipt names the target at fault.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_native(
+        &mut self,
+        run: &Run<'_>,
+        git: &Git<'_>,
+        selectors: &str,
+        reload: Option<&ReloadQueue>,
+        waiting: &mut Vec<(PathBuf, &Target)>,
+        results: &mut BTreeMap<PathBuf, bool>,
+        receipt: &mut Receipt,
+    ) -> io::Result<()> {
+        let targets = std::mem::take(waiting);
+        let mise = |action: [&str; 2], targets: &[(PathBuf, &Target)]| {
+            let mut command =
+                validation::command(run, git.root(), ["bootstrap", "dotfiles"], false)?;
             command
+                .args(action)
+                .arg("--")
+                .args(targets.iter().map(|(_, target)| &target.target))
                 .env("DOTS_ROOT", git.root())
                 .env("MISE_NO_HOOKS", "1")
                 .env(
                     "MISE_ENV",
-                    reload.map_or(validated.apply.selectors.as_str(), |queue| {
-                        queue.selectors.as_str()
-                    }),
+                    reload.map_or(selectors, |queue| queue.selectors.as_str()),
                 );
-            if hook_failed(
-                receipt,
-                "mise dotfile apply failed",
-                COPY_ACTION,
-                run.probe(command).map(|output| output.status),
-            ) {
-                return Ok(false);
+            run.probe(command)
+        };
+        let apply = ["apply", "--yes"];
+        // Mise ignores a target that it no longer declares when others match,
+        // and does not see a source go missing during the same apply.
+        let shared = targets.len() > 1
+            && mise(apply, &targets).is_ok_and(|output| output.status.success())
+            && mise(["status", "--json"], &targets).is_ok_and(|output| {
+                serde_json::from_slice::<Status>(&output.stdout).is_ok_and(|status| {
+                    targets.iter().all(|(_, target)| {
+                        status.files.iter().any(|row| {
+                            row.target == target.target
+                                && row.effective_source().is_some_and(Path::exists)
+                        })
+                    })
+                })
+            });
+        if targets.len() > 1 && run.cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        for job in targets {
+            let applied = shared
+                || !hook_failed(
+                    receipt,
+                    "mise dotfile apply failed",
+                    COPY_ACTION,
+                    mise(apply, std::slice::from_ref(&job)).map(|output| output.status),
+                );
+            if applied {
+                self.state.known.remove(&job.0);
             }
+            results.insert(job.0, applied);
         }
-        if previous_copy.is_some() {
-            self.state.known.remove(path);
-        }
-        Ok(true)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2024,6 +2072,20 @@ fn read_copy(source: &Path, permissions: Option<&str>) -> io::Result<Image> {
     Ok(Image::Regular { bytes, mode })
 }
 
+/// Whether a target is already the link or the copy it declares.
+fn in_place(filesystem: &Dir, path: &Path, target: &Target) -> bool {
+    let Some(source) = target.effective_source() else {
+        return false;
+    };
+    let current = fs_relative(path).and_then(|path| filesystem.read_path(path));
+    current.is_ok_and(|current| match target.mode.as_str() {
+        "symlink" => current == Image::Link(source.into()),
+        "copy" => read_copy(source, target.permissions.as_deref())
+            .is_ok_and(|expected| current == expected),
+        _ => false,
+    })
+}
+
 fn copy_mode(source_mode: u32, permissions: Option<&str>) -> io::Result<u32> {
     let mode = match permissions {
         Some(value) => u32::from_str_radix(value, 8).map_err(io::Error::other)?,
@@ -2074,21 +2136,6 @@ fn variants(item: &Item) -> impl Iterator<Item = &toml_edit::InlineTable> {
         .into_iter()
         .flatten()
         .filter_map(toml_edit::Value::as_inline_table)
-}
-
-/// Whether mise takes the declared source as written. It derives an omitted
-/// one from `dotfiles.root`, which may be a template that an earlier apply or
-/// the reload profile changes, and it renders the target of a variant.
-fn fixed_source(item: &Item) -> bool {
-    item.as_table_like().is_some_and(|entry| {
-        entry
-            .iter()
-            .all(|(key, _)| matches!(key, "source" | "mode" | "variants" | "depends"))
-    }) && item
-        .get("source")
-        .and_then(Item::as_str)
-        .is_some_and(|source| !source.contains('{'))
-        && variants(item).all(|variant| !variant.contains_key("target"))
 }
 
 fn omit_permissions(item: &mut Item) {

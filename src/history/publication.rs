@@ -17,6 +17,8 @@ const MARKER: &str = ".mise-history/format.toml";
 const MANIFEST: &str = ".mise-history/manifest.json";
 /// How much content to hold at once. The audit reads a larger blob by itself.
 const READ_AHEAD_LIMIT: usize = 16 * 1024 * 1024;
+/// How many checkpoints to list at once.
+const READ_AHEAD_CHECKPOINTS: usize = 32;
 const MAGIC: &[u8] = b"mise-encrypted-file-v1\n";
 const REVIEW: &str = "Keep the current store and inspect the checkpoint in a private copy. To publish fresh history, copy your configuration with encrypted tracking, set its history origin and dots_state_repo to an empty private repository, and run dots backup with a separate MISE_STATE_DIR";
 const RECONCILE: &str = "Inspect and reconcile the destination host branch in a separate private clone, then retry backup";
@@ -407,13 +409,26 @@ fn audit(
     if commits.is_empty() {
         return Ok(());
     }
-    let ahead = ReadAhead::new(feed, &commits);
-    let read = &|args: &[&str]| ahead.answer(args).map_or_else(|| read(args), Ok);
+    let commits: Vec<&[u8]> = line(&commits).split(|&b| b == b'\n').collect();
+    let ahead = RefCell::new(None);
+    let read = &|args: &[&str]| {
+        let ahead = ahead.borrow();
+        let answer = ahead
+            .as_ref()
+            .and_then(|ahead: &ReadAhead<_>| ahead.answer(args));
+        answer.map_or_else(|| read(args), Ok)
+    };
     let mut manifests = HashMap::new();
     let mut saved_manifests = HashMap::new();
     let mut markers = HashSet::new();
     let mut checked = HashSet::new();
-    for id in line(&commits).split(|&b| b == b'\n') {
+    for (index, id) in commits.iter().enumerate() {
+        if index % READ_AHEAD_CHECKPOINTS == 0 {
+            let end = commits.len().min(index + READ_AHEAD_CHECKPOINTS);
+            // Let go of one group before reading the next.
+            ahead.take();
+            ahead.replace(Some(ReadAhead::new(feed, &commits[index..end])));
+        }
         let id = parse_oid(id)
             .ok_or_else(|| refusal("could not enumerate the checkpoints to publish", REVIEW))?;
         let unverified = |path: &str| {
@@ -574,7 +589,7 @@ fn blob(
     (data.len() == size).then_some(data)
 }
 
-/// Output that the audit's own commands would give, read ahead for all of the
+/// Output that the audit's own commands would give, read ahead for a group of
 /// checkpoints at once. Each Git process gets its whole input at the start.
 /// Whatever Git does not answer plainly is left out, and the audit then runs
 /// the command itself.
@@ -594,7 +609,7 @@ struct Blobs {
 }
 
 impl<'a, F: Fn(&[&str], &str) -> io::Result<Output>> ReadAhead<'a, F> {
-    fn new(feed: &'a F, commits: &[u8]) -> Self {
+    fn new(feed: &'a F, commits: &[&[u8]]) -> Self {
         let mut ahead = Self {
             feed,
             trees: HashMap::new(),
@@ -644,10 +659,10 @@ impl<'a, F: Fn(&[&str], &str) -> io::Result<Output>> ReadAhead<'a, F> {
     /// Git lists a whole tree as its difference from the empty one, without
     /// looking at parents. Naming the trees through the commits makes it check
     /// both.
-    fn list_trees(&mut self, commits: &[u8]) -> Option<Vec<String>> {
-        let ids: Vec<&str> = line(commits)
-            .split(|&b| b == b'\n')
-            .map(parse_oid)
+    fn list_trees(&mut self, commits: &[&[u8]]) -> Option<Vec<String>> {
+        let ids: Vec<&str> = commits
+            .iter()
+            .map(|id| parse_oid(id))
             .collect::<Option<_>>()?;
         let input: String = ids.iter().map(|id| format!("{id}^{{tree}}\n")).collect();
         let format = "--batch-check=%(objectname) %(objecttype)";

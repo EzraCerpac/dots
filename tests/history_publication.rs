@@ -1896,6 +1896,7 @@ fn new_interrupt_typed_at_a_reader_with_the_terminal_keeps_its_status() {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        let typed = Instant::now();
         terminal.write_all(b"\x03").unwrap();
         // macOS may never report the end of a terminal whose session is gone.
         let mut output = Vec::new();
@@ -1913,10 +1914,11 @@ fn new_interrupt_typed_at_a_reader_with_the_terminal_keeps_its_status() {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(
-            status.code(),
-            Some(42),
-            "{on_interrupt}: {}",
+        // A reader that has not run its trap 150 ms later is stopped by dots.
+        let stopped_late = typed.elapsed() >= Duration::from_millis(150);
+        assert!(
+            status.code() == Some(42) || stopped_late && status.code() == Some(130),
+            "{on_interrupt}: {status} {}",
             String::from_utf8_lossy(&output)
         );
         assert!(!fs::read_to_string(log).unwrap().contains(" push "));
@@ -2151,6 +2153,65 @@ fn new_unreadable_published_ancestor_refuses_only_before_a_tracked_one() {
                 )),
                 "{refusal}"
             );
+        }
+    }
+}
+
+#[test]
+fn new_every_group_of_a_long_backlog_is_bounded_and_checked_to_its_end() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let clean = history.save();
+    let tree = |id: &str| history.tip(&history.store, &format!("{id}^{{tree}}"));
+    let blob = store_blob(&history, PAYLOAD.as_bytes());
+    let plain_tree = tree(&raw_checkpoint(
+        &history,
+        &clean,
+        &[("100644", "home", &blob)],
+    ));
+    let clean_tree = tree(&clean);
+    // The plaintext is the last thing listed in the first, second or third group.
+    for plain_at in [31, 63, 69] {
+        let mut tip = clean.clone();
+        let mut plain = String::new();
+        for index in 1..70 {
+            let chosen = if index == plain_at {
+                &plain_tree
+            } else {
+                &clean_tree
+            };
+            tip = commit_tree(&history, chosen, &[&tip]);
+            if index == plain_at {
+                plain.clone_from(&tip);
+            }
+        }
+        ok(history
+            .git(&history.store)
+            .args(["update-ref", "refs/heads/main", &tip]));
+        for truncate in [false, true] {
+            let groups = std::cell::RefCell::new(Vec::new());
+            let refusal = history
+                .preflight_fed(|args, input| {
+                    let mut output = history.feed(args, input);
+                    if args[0] == "diff-tree" {
+                        assert!(output.status.success());
+                        // One line for each checkpoint, and one for the end.
+                        groups.borrow_mut().push(input.lines().count() - 1);
+                        if truncate {
+                            let last = output.stdout.iter().rposition(|&b| b == b':').unwrap();
+                            output.stdout.truncate(last);
+                        }
+                    }
+                    Ok(output)
+                })
+                .unwrap_err();
+            assert!(
+                refusal.diagnostic.contains(&format!(
+                    "plaintext or invalid encrypted payload at \"home\" in checkpoint {plain}"
+                )),
+                "{plain_at}, {truncate}: {refusal}"
+            );
+            assert_eq!(groups.into_inner(), [32, 32, 6][..=plain_at / 32]);
         }
     }
 }

@@ -75,7 +75,40 @@ impl Image {
     }
 }
 
-pub(super) struct Dir(File);
+#[derive(Clone, Copy)]
+pub(super) enum Flush {
+    /// On disk when the call returns.
+    Full,
+    /// On disk before anything written later. A power loss can undo the most
+    /// recent steps, but never leaves a later one without an earlier one. The
+    /// caller ends the sequence with a full flush on the same device.
+    Ordered,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FULL_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Flush {
+    pub fn sync(self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if matches!(self, Self::Full) {
+            FULL_FLUSHES.set(FULL_FLUSHES.get() + 1);
+        }
+        // macOS does a full flush instead where the drive has no barrier.
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::Ordered)
+            // SAFETY: the descriptor is open and the command ignores its argument.
+            && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC, 0) } == 0
+        {
+            return Ok(());
+        }
+        file.sync_all()
+    }
+}
+
+pub(super) struct Dir(File, Flush);
 
 impl Dir {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -83,7 +116,16 @@ impl Dir {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)
-            .map(Self)
+            .map(|file| Self(file, Flush::Full))
+    }
+
+    /// Only order the changes made through this directory and those below it.
+    pub fn ordered(self) -> Self {
+        Self(self.0, Flush::Ordered)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.1.sync(&self.0)
     }
 
     fn subdir(&self, name: &OsStr, create: bool) -> io::Result<Self> {
@@ -93,7 +135,7 @@ impl Dir {
             // SAFETY: name and the directory descriptor live through openat;
             // a successful result transfers one descriptor to File.
             let fd = unsafe { libc::openat(self.fd(), name.as_ptr(), flags) };
-            owned(fd).map(Self)
+            owned(fd).map(|file| Self(file, self.1))
         };
         match open() {
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
@@ -102,7 +144,7 @@ impl Dir {
                 if made != 0 && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
                     return Err(io::Error::last_os_error());
                 }
-                self.0.sync_all()?;
+                self.sync()?;
                 open()
             }
             result => result,
@@ -114,7 +156,7 @@ impl Dir {
     }
 
     pub fn parent(&self, path: &Path, create: bool) -> io::Result<(Self, CString)> {
-        let mut dir = Self(self.0.try_clone()?);
+        let mut dir = Self(self.0.try_clone()?, self.1);
         let parent = path.parent().ok_or_else(|| invalid("path has no parent"))?;
         for part in parent.components() {
             let std::path::Component::Normal(part) = part else {
@@ -229,8 +271,8 @@ impl Dir {
         if result != 0 {
             return Err(io::Error::last_os_error());
         }
-        saved.0.sync_all()?;
-        self.0.sync_all()
+        saved.sync()?;
+        self.sync()
     }
 
     fn link_to(&self, name: &CString, dir: &Dir, target: &CString) -> io::Result<()> {
@@ -239,7 +281,7 @@ impl Dir {
         let result =
             unsafe { libc::linkat(self.fd(), name.as_ptr(), dir.fd(), target.as_ptr(), 0) };
         checked(result)?;
-        dir.0.sync_all()
+        dir.sync()
     }
 
     fn restore_to(
@@ -336,16 +378,16 @@ pub(super) fn private_dir(parent: &Path, prefix: &str) -> io::Result<tempfile::T
 }
 
 pub(super) fn write_private(path: &Path, image: &Image) -> io::Result<()> {
-    write_image(path, image, true)
+    write_image(path, image, Some(Flush::Full))
 }
 
 /// Validation reads these files immediately and discards the entire directory.
 /// Keep exclusive creation and permissions, but no crash recovery depends on them.
 pub(super) fn write_scratch(path: &Path, image: &Image) -> io::Result<()> {
-    write_image(path, image, false)
+    write_image(path, image, None)
 }
 
-fn write_image(path: &Path, image: &Image, durable: bool) -> io::Result<()> {
+pub(super) fn write_image(path: &Path, image: &Image, flush: Option<Flush>) -> io::Result<()> {
     match image {
         Image::Regular { bytes, mode } => {
             let mut file = OpenOptions::new()
@@ -355,8 +397,8 @@ fn write_image(path: &Path, image: &Image, durable: bool) -> io::Result<()> {
                 .open(path)?;
             file.write_all(bytes)?;
             file.set_permissions(fs::Permissions::from_mode(*mode))?;
-            if durable {
-                file.sync_all()?;
+            if let Some(flush) = flush {
+                flush.sync(&file)?;
             }
             Ok(())
         }

@@ -601,9 +601,7 @@ mod tests {
         ));
 
         // Only a range that excludes its own full commit ID skips the scanner.
-        let child = git
-            .commit(&format!("{revision}^{{tree}}"), &[&revision], "child")
-            .unwrap();
+        let child = fixture_commit(&git, "child");
         assert!(scratch.scan(&run, &child, &[&child]).unwrap().is_empty());
         assert!(
             scratch

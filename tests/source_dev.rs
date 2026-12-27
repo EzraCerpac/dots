@@ -1915,7 +1915,7 @@ fn new_sync_with_nothing_to_scan_requires_gitleaks_without_starting_it() {
         }
         let output = finish(&mut sync);
         assert_eq!(output.status.code(), Some(1), "{state}: {output:?}");
-        has(&stdout(&output), "gitleaks not found");
+        has(stdout(&output), "gitleaks not found");
         assert_eq!(f.tip(&f.a), before, "{state}");
         assert!(!f.a.join("remote").exists(), "{state}");
     }

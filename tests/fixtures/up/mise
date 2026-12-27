@@ -51,6 +51,7 @@ case "${1-}" in
         esac
         ;;
     which)
+        [ ! -f "slow-$2" ] || /bin/sleep 3
         case "$2" in
             jq) command -v jq ;;
             dots) printf 'manager lookup\n' >> calls; exit 1 ;;

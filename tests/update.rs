@@ -848,64 +848,78 @@ fn new_manager_filtered_install_reports_failed_shim_refresh() {
 }
 
 #[test]
-fn new_questions_before_the_install_leave_out_tools_without_an_installed_version() {
-    let fixture = Fixture::new();
-    fixture.write(
-        "config.toml",
-        "[vars]\ndots_profiles = 'laptop'\n[tools]\n'github:EzraCerpac/dots' = 'latest'\n",
-    );
-    let config = fixture.world.root().join("config.toml");
-    fixture.write(
-        "config-files.json",
-        &serde_json::json!([{
-            "path": config,
-            "tools": ["present", "unresolved", "failed", "malformed", "absent", "github:EzraCerpac/dots"]
-        }])
-        .to_string(),
-    );
-    fixture.write(
-        "tools-before.json",
-        r#"{"present":[{"version":"1","requested_version":"latest","active":true,"installed":true}]}"#,
-    );
-    fixture.write("manager-policy", "");
-    fixture.write("tool-filters", "");
-    fixture.executable(
-        &fixture.world.root().join("dots/hooks/update.d/10-filter"),
-        "#!/bin/sh\nprintf '%s' \"${MISE_DISABLE_TOOLS-unset}\" > hook-filter\n",
-    );
-    fixture.run(0);
-
-    let root = fixture.world.root();
-    let asked = fs::read_to_string(root.join("tool-filters")).unwrap();
-    let filters = |args: &str| {
-        asked
-            .lines()
-            .filter_map(|line| line.split_once('|'))
-            .filter(|(_, call)| call.starts_with(args))
-            .map(|(filter, _)| filter)
-            .collect::<Vec<_>>()
-    };
+fn new_slow_question_makes_later_ones_leave_out_tools_without_an_installed_version() {
     let left_out = "unrelated,absent";
+    // The slow question, then the filters for `which dots` and for listing tools.
+    let survey_after_dots = ["", "", left_out, "", "", ""];
+    let mut cases = vec![
+        (None, "", vec![""; 5]),
+        (Some("slow-dots"), "", survey_after_dots.to_vec()),
+    ];
     if cfg!(target_os = "macos") {
-        assert_eq!(filters("which ruby"), [left_out], "{asked}");
+        cases.push((Some("slow-ruby"), left_out, survey_after_dots.to_vec()));
     }
-    assert_eq!(filters("which dots"), [left_out], "{asked}");
-    // The survey, the search for a missing dots, then before and after changes.
-    assert_eq!(
-        filters("ls --current"),
-        ["", "", left_out, "", "", ""],
-        "{asked}"
-    );
-    assert_eq!(filters("upgrade"), [""], "{asked}");
-    assert_eq!(
-        filters("install"),
-        ["unrelated,github:EzraCerpac/dots"],
-        "{asked}"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("hook-filter")).unwrap(),
-        "unset"
-    );
+    for (slow, dots_filter, list_filters) in cases {
+        let fixture = Fixture::new();
+        fixture.write(
+            "config.toml",
+            "[vars]\ndots_profiles = 'laptop'\n[tools]\n'github:EzraCerpac/dots' = 'latest'\n",
+        );
+        let root = fixture.world.root();
+        fixture.write(
+            "config-files.json",
+            &serde_json::json!([{
+                "path": root.join("config.toml"),
+                "tools": ["present", "unresolved", "failed", "malformed", "absent", "github:EzraCerpac/dots"]
+            }])
+            .to_string(),
+        );
+        fixture.write(
+            "tools-before.json",
+            r#"{"present":[{"version":"1","requested_version":"latest","active":true,"installed":true}]}"#,
+        );
+        fixture.write("manager-policy", "");
+        fixture.write("tool-filters", "");
+        if let Some(slow) = slow {
+            fixture.write(slow, "");
+        }
+        fixture.executable(
+            &root.join("dots/hooks/update.d/10-filter"),
+            "#!/bin/sh\nprintf '%s' \"${MISE_DISABLE_TOOLS-unset}\" > hook-filter\n",
+        );
+        fixture.run(0);
+
+        let asked = fs::read_to_string(root.join("tool-filters")).unwrap();
+        let filters = |args: &str| {
+            asked
+                .lines()
+                .filter_map(|line| line.split_once('|'))
+                .filter(|(_, call)| call.starts_with(args))
+                .map(|(filter, _)| filter)
+                .collect::<Vec<_>>()
+        };
+        if cfg!(target_os = "macos") {
+            assert_eq!(filters("which ruby"), [""], "{slow:?}: {asked}");
+        }
+        assert_eq!(filters("which dots"), [dots_filter], "{slow:?}: {asked}");
+        assert_eq!(filters("ls --current"), list_filters, "{slow:?}: {asked}");
+        // A healthy update asks nothing extra.
+        assert_eq!(
+            filters("tool absent --installed").len(),
+            usize::from(slow.is_some()),
+            "{slow:?}: {asked}"
+        );
+        assert_eq!(filters("upgrade"), [""], "{slow:?}: {asked}");
+        assert_eq!(
+            filters("install"),
+            ["unrelated,github:EzraCerpac/dots"],
+            "{slow:?}: {asked}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("hook-filter")).unwrap(),
+            "unset"
+        );
+    }
 }
 
 #[test]

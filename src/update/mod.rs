@@ -124,23 +124,24 @@ fn update(run: &Run<'_>, mas: bool) {
         });
     }
 
-    let filtered = tools::installed_only(run, &mise, &files);
-    let installed_only = filtered.as_ref().unwrap_or(&mise);
+    let before_install = mise.unfiltered();
     let mut package_update = None;
     step(run, "Inspect declared packages", |_| {
         package_update = Some(packages::Update::inspect(
             ctx,
             run,
-            installed_only,
+            &before_install,
             &config,
             mas,
         )?);
         Ok(Outcome::Completed)
     });
+    tools::avoid_waits(run, &before_install, &files);
     let manager = tools::manager_source(run, &files, package_update.as_ref());
     let manager_before = manager
         .as_ref()
-        .and_then(|source| tools::manager_baseline(ctx, run, installed_only, source));
+        .and_then(|source| tools::manager_baseline(ctx, run, &before_install, source));
+    tools::avoid_waits(run, &before_install, &files);
     let mut app_store = None;
     if let Some(packages) = &package_update
         && packages.has_managers()
@@ -164,7 +165,7 @@ fn update(run: &Run<'_>, mas: bool) {
 
         let direct = manager::direct(run, &mise, &files);
         let (tools_ok, tools_upgraded) =
-            tools::update(ctx, run, &mise, installed_only, direct.as_ref());
+            tools::update(ctx, run, &mise, &before_install, direct.as_ref());
 
         if !validate_configuration(ctx, run) {
             return None;

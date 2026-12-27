@@ -1,12 +1,13 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -20,11 +21,15 @@ use crate::{Ctx, Env, Fail};
 #[cfg(test)]
 mod tests;
 
+/// mise answers from local files in well under a second.
+const SLOW_ANSWER: Duration = Duration::from_secs(3);
+
 pub struct Mise<'a> {
     ctx: &'a Ctx,
     binary: PathBuf,
     selected: Selection,
-    tool_filter: Option<(&'static str, String)>,
+    tool_filter: OnceLock<(&'static str, String)>,
+    waited: AtomicBool,
 }
 
 impl<'a> Mise<'a> {
@@ -53,24 +58,47 @@ impl<'a> Mise<'a> {
             ctx,
             binary,
             selected,
-            tool_filter: None,
+            tool_filter: OnceLock::new(),
+            waited: AtomicBool::new(false),
         })
     }
 
-    /// The same mise with a tool setting for [`Self::filter_tools`] to apply.
-    pub(crate) fn with_tool_filter(&self, filter: (&'static str, String)) -> Self {
+    /// The same mise with its own tool filter, which starts empty.
+    pub(crate) fn unfiltered(&self) -> Self {
         Self {
             ctx: self.ctx,
             binary: self.binary.clone(),
             selected: self.selected.clone(),
-            tool_filter: Some(filter),
+            tool_filter: OnceLock::new(),
+            waited: AtomicBool::new(false),
         }
     }
 
+    /// Set the tool setting for [`Self::filter_tools`] to apply.
+    pub(crate) fn set_tool_filter(&self, filter: (&'static str, String)) {
+        let _ = self.tool_filter.set(filter);
+    }
+
     pub(crate) fn filter_tools(&self, command: &mut Command) {
-        if let Some((name, value)) = &self.tool_filter {
+        if let Some((name, value)) = self.tool_filter.get() {
             command.env(name, value);
         }
+    }
+
+    /// Ask `mise which`, noting an answer that probably waited for the network.
+    pub(crate) fn probe_which(&self, run: &Run<'_>, mut command: Command) -> io::Result<Output> {
+        self.filter_tools(&mut command);
+        let started = Instant::now();
+        let result = run.probe(command);
+        if started.elapsed() >= SLOW_ANSWER {
+            self.waited.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Whether `mise which` was slow since the last time this was asked.
+    pub(crate) fn take_waited(&self) -> bool {
+        self.waited.swap(false, Ordering::Relaxed)
     }
 
     pub fn command<I, S>(&self, args: I) -> Result<Command, Fail>
@@ -235,12 +263,11 @@ impl<'a> Mise<'a> {
         if let Some((_, Some(selected))) = command.get_envs().find(|(key, _)| *key == "MISE_ENV") {
             probe.env("MISE_ENV", selected);
         }
-        self.filter_tools(&mut probe);
         probe.args(["which", "ruby"]);
         let result = match run {
             Some(run) => {
                 probe.env("MISE_SELF_UPDATE_AUTO", "false");
-                run.probe(probe)
+                self.probe_which(run, probe)
             }
             None => probe.output(),
         };

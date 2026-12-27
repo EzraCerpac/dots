@@ -12,7 +12,8 @@ use crate::process::{Cwd, Mise};
 use crate::run::{Change, Issue, Outcome, Policy, Run, StageId};
 
 use super::{
-    Step, Versions, child, issue, json, manager, mise_command, probe, record_changes, step,
+    Step, Versions, child, issue, json, manager, mise_command, probe, probe_output, record_changes,
+    step,
 };
 
 pub(super) type ToolList = BTreeMap<String, Vec<Tool>>;
@@ -34,11 +35,20 @@ pub(super) fn list(run: &Run<'_>, mise: &Mise<'_>) -> Result<ToolList, Issue> {
     json(run, mise_command(run, mise, ["ls", "--current", "--json"]))
 }
 
-/// Prepare mise for questions about installed tools, before this run installs any.
+/// After a slow answer, stop later questions about installed tools from waiting too.
 ///
 /// mise looks up versions for a declared tool that has none installed, which can
 /// wait for the network. Such a tool cannot change these answers, so leave it out.
-pub(super) fn installed_only<'a>(run: &Run<'_>, mise: &Mise<'a>, files: &[u8]) -> Option<Mise<'a>> {
+/// Only for questions asked before this run installs any tools.
+pub(super) fn avoid_waits(run: &Run<'_>, mise: &Mise<'_>, files: &[u8]) {
+    if mise.take_waited()
+        && let Some(filter) = absent_filter(run, mise, files)
+    {
+        mise.set_tool_filter(filter);
+    }
+}
+
+fn absent_filter(run: &Run<'_>, mise: &Mise<'_>, files: &[u8]) -> Option<(&'static str, String)> {
     #[derive(Deserialize)]
     struct ConfigFile {
         #[serde(default)]
@@ -56,9 +66,6 @@ pub(super) fn installed_only<'a>(run: &Run<'_>, mise: &Mise<'a>, files: &[u8]) -
         .iter()
         .flat_map(|file| file.tools.iter().map(String::as_str))
         .collect();
-    if declared.is_empty() {
-        return None;
-    }
     let listed: ToolList = json(run, offline(&["ls", "--current", "--json"])).ok()?;
     let absent: Vec<&str> = declared
         .into_iter()
@@ -74,7 +81,7 @@ pub(super) fn installed_only<'a>(run: &Run<'_>, mise: &Mise<'a>, files: &[u8]) -
     if absent.is_empty() {
         return None;
     }
-    Some(mise.with_tool_filter(manager::leave_out(run, mise, &absent)?))
+    manager::leave_out(run, mise, &absent)
 }
 
 fn snapshot(tools: &ToolList) -> Versions {
@@ -118,13 +125,13 @@ pub(super) fn update(
     ctx: &Ctx,
     run: &Run<'_>,
     mise: &Mise<'_>,
-    installed_only: &Mise<'_>,
+    before_install: &Mise<'_>,
     direct: Option<&manager::Direct>,
 ) -> (bool, bool) {
     let mut baseline = None;
     let installed = step(run, "Install declared mise tools", |id| {
         let command = mise_command(run, mise, ["ls", "--current", "--json"]).map(|mut cmd| {
-            installed_only.filter_tools(&mut cmd);
+            before_install.filter_tools(&mut cmd);
             cmd
         });
         baseline = json(run, command).ok();
@@ -277,13 +284,12 @@ pub(super) enum ManagerBaseline {
 }
 
 pub(super) fn probe_path(run: &Run<'_>, mise: &Mise<'_>, args: &[&str]) -> Option<PathBuf> {
-    let command = mise_command(run, mise, args).map(|mut cmd| {
-        if args.first() == Some(&"which") {
-            mise.filter_tools(&mut cmd);
-        }
-        cmd
-    });
-    let mut bytes = probe(run, command).ok()?;
+    let command = mise_command(run, mise, args);
+    let mut bytes = if args.first() == Some(&"which") {
+        probe_output(mise.probe_which(run, command.ok()?).ok()?).ok()?
+    } else {
+        probe(run, command).ok()?
+    };
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }

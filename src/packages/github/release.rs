@@ -66,17 +66,20 @@ impl Client {
 
     pub fn latest(&self, repo: &str, run: &Run<'_>) -> Result<(String, Release), Fail> {
         let response = self.lookup(repo, run)?;
-        let mut metadata = Vec::new();
-        response
-            .into_body()
-            .into_reader()
-            .take(MAX_METADATA + 1)
-            .read_to_end(&mut metadata)
-            .map_err(|err| {
-                failure(format!(
-                    "could not read GitHub release metadata for {repo}: {err}"
-                ))
-            })?;
+        let metadata = cancellable(run, move || {
+            let mut metadata = Vec::new();
+            response
+                .into_body()
+                .into_reader()
+                .take(MAX_METADATA + 1)
+                .read_to_end(&mut metadata)
+                .map(|_| metadata)
+        })?
+        .map_err(|err| {
+            failure(format!(
+                "could not read GitHub release metadata for {repo}: {err}"
+            ))
+        })?;
         check_cancellation(run)?;
         if metadata.len() as u64 > MAX_METADATA {
             return Err(failure(
@@ -110,12 +113,12 @@ impl Client {
             if remaining.is_zero() {
                 break;
             }
-            let response = self
+            let request = self
                 .request(&url, "application/vnd.github+json")
                 .config()
                 .timeout_global(Some(remaining))
-                .build()
-                .call()
+                .build();
+            let response = cancellable(run, move || request.call())?
                 .map_err(|err| match err {
                     Error::StatusCode(404) => failure(format!(
                         "{repo} has no accessible stable GitHub release; source builds are not supported"
@@ -160,38 +163,39 @@ impl Client {
         };
 
         // Downloads can redirect to signed storage URLs. ureq removes Authorization.
-        let response = self
+        let request = self
             .request(&url, "application/octet-stream")
             .config()
             .max_redirects(MAX_REDIRECTS)
-            .build()
-            .call()
-            .map_err(|err| match err {
-                Error::StatusCode(status) => failure(format!(
-                    "GitHub release archive download failed (HTTP {status})"
-                )),
-                _ => failure("could not download the GitHub release archive"),
-            })?;
+            .build();
+        let response = cancellable(run, move || request.call())?.map_err(|err| match err {
+            Error::StatusCode(status) => failure(format!(
+                "GitHub release archive download failed (HTTP {status})"
+            )),
+            _ => failure("could not download the GitHub release archive"),
+        })?;
         let mut reader = response.into_body().into_reader();
+        // The file has no name, so an abandoned download leaves nothing behind.
         let mut file = tempfile::tempfile().map_err(archive_io)?;
-        let mut buffer = [0; 64 * 1024];
-        let mut size = 0;
-        let mut digest = Sha256::new();
-        loop {
-            check_cancellation(run)?;
-            let count = reader.read(&mut buffer).map_err(archive_io)?;
-            if count == 0 {
-                break;
+        let (mut file, size, digest) = cancellable(run, move || {
+            let mut buffer = [0; 64 * 1024];
+            let mut size = 0;
+            let mut digest = Sha256::new();
+            loop {
+                let count = reader.read(&mut buffer).map_err(archive_io)?;
+                if count == 0 {
+                    return Ok((file, size, digest));
+                }
+                size += count as u64;
+                if size > MAX_ARCHIVE {
+                    return Err(failure(
+                        "release archive exceeds the 512 MiB inspection limit",
+                    ));
+                }
+                digest.update(&buffer[..count]);
+                file.write_all(&buffer[..count]).map_err(archive_io)?;
             }
-            size += count as u64;
-            if size > MAX_ARCHIVE {
-                return Err(failure(
-                    "release archive exceeds the 512 MiB inspection limit",
-                ));
-            }
-            digest.update(&buffer[..count]);
-            file.write_all(&buffer[..count]).map_err(archive_io)?;
-        }
+        })??;
         if size != asset.size {
             return Err(failure(
                 "GitHub release archive size differs from its metadata",
@@ -233,9 +237,20 @@ fn lookup_redirect(location: &str) -> Option<Uri> {
 
 fn check_cancellation(run: &Run<'_>) -> Result<(), Fail> {
     if run.cancelled() {
-        return Err(Fail::new(130, "GitHub release resolution interrupted"));
+        return Err(interrupted());
     }
     Ok(())
+}
+
+fn cancellable<T: Send + 'static>(
+    run: &Run<'_>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Fail> {
+    run.cancellable(work).ok_or_else(interrupted)
+}
+
+fn interrupted() -> Fail {
+    Fail::new(130, "GitHub release resolution interrupted")
 }
 
 fn archive_io(error: io::Error) -> Fail {
@@ -475,6 +490,10 @@ fn wildcard_version(name: &str, version: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::Sink;
+    use crate::supervisor::tests::{bounded_fixture, fixture_context};
+    use nix::libc;
+    use ureq::{SendBody, http::Request, middleware::MiddlewareNext};
 
     const MAC: Platform = Platform {
         os: "macos",
@@ -592,6 +611,62 @@ mod tests {
         ] {
             assert!(lookup_redirect(location).is_none(), "{location}");
         }
+    }
+
+    /// Interrupts the process, then never completes.
+    fn stall() -> ! {
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        loop {
+            std::thread::park();
+        }
+    }
+
+    struct StalledBody;
+
+    impl Read for StalledBody {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            stall()
+        }
+    }
+
+    #[test]
+    fn interrupt_ends_a_stalled_request_or_body_at_once() {
+        const TEST: &str =
+            "packages::github::release::tests::interrupt_ends_a_stalled_request_or_body_at_once";
+        const FLAG: &str = "DOTS_GITHUB_STALL_FIXTURE";
+        if let Some(path) = std::env::var_os(FLAG) {
+            let ctx = fixture_context(path.as_ref(), false);
+            let mut release = release(&["tool.zip"]);
+            let asset = &mut release.assets[0];
+            asset.browser_download_url =
+                "https://github.com/owner/tool/releases/download/v1/tool.zip".to_owned();
+            for stall_body in [false, true] {
+                let agent = Agent::config_builder()
+                    .middleware(move |_: Request<SendBody>, _: MiddlewareNext<'_>| {
+                        if !stall_body {
+                            stall()
+                        }
+                        Ok(Response::new(Body::builder().reader(StalledBody)))
+                    })
+                    .build()
+                    .into();
+                let client = Client { agent, token: None };
+                let run = Run::begin(&ctx, Sink::Unreported);
+                let lookup = client.latest("owner/tool", &run).err().unwrap();
+                assert_eq!(lookup.status, 130, "{}", lookup.diagnostic);
+                drop(run);
+                let run = Run::begin(&ctx, Sink::Unreported);
+                let download = client
+                    .download("owner/tool", &release.assets[0], &run)
+                    .unwrap_err();
+                assert_eq!(download.status, 130, "{}", download.diagnostic);
+            }
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let output = bounded_fixture(fixture.path(), FLAG, TEST);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fixture.path().read_dir().unwrap().count(), 0);
     }
 
     #[test]

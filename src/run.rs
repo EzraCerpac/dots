@@ -2,7 +2,8 @@ use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ChildCommand, ExitStatus, Output, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use crate::report::{self, Command, Report, Stage};
 pub use crate::report::{Change, Issue, Outcome, StageId};
@@ -256,6 +257,31 @@ impl<'a> Run<'a> {
 
     pub fn cancelled(&self) -> bool {
         self.supervisor.cancelled()
+    }
+
+    /// Run blocking work that cannot check for cancellation, such as a network
+    /// request. On cancellation, return `None` and abandon its thread, which can
+    /// run until the process exits. The work must therefore leave nothing behind
+    /// when it is cut off at any point.
+    pub(crate) fn cancellable<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(10)) {
+                Ok(result) => return Some(result),
+                Err(mpsc::RecvTimeoutError::Timeout) if self.cancelled() => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let panic = worker.join().expect_err("the work sends its result");
+                    std::panic::resume_unwind(panic)
+                }
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {

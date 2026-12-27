@@ -1749,6 +1749,64 @@ esac"#,
 }
 
 #[test]
+fn new_github_add_cancels_a_stalled_release_lookup() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let world = fixture("");
+    fake_mise(&world, "exit 91");
+    let config = world.root().join("config.toml");
+    let before = fs::read(&config).unwrap();
+    // A proxy that accepts the request to connect to GitHub and never answers.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let mut child = dots(&world)
+        .env("HTTPS_PROXY", &url)
+        .args(["add", "--base", "https://github.com/OWNER/NAME"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let connection = loop {
+        match proxy.accept() {
+            Ok((connection, _)) => break Some(connection),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break None,
+        }
+    };
+    let mut request = [0; 7];
+    let requested = connection.as_ref().is_some_and(|mut connection| {
+        connection.set_nonblocking(false).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        connection.read_exact(&mut request).is_ok()
+    });
+    if requested {
+        assert_eq!(
+            unsafe { nix::libc::kill(child.id() as i32, nix::libc::SIGINT) },
+            0
+        );
+    }
+    // The lookup's own limit is 60 seconds.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        let status = child.try_wait().unwrap();
+        if status.is_some() || Instant::now() >= deadline || !requested {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if status.is_none() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert_eq!(&request, b"CONNECT", "the lookup did not start");
+    assert_eq!(status.and_then(|status| status.code()), Some(130));
+    assert_eq!(fs::read(config).unwrap(), before);
+}
+
+#[test]
 fn new_add_refuses_disabled_native_manager_without_rewriting_pins() {
     let world = fixture(
         "\n[settings.system_packages]\nmanagers = []\n[bootstrap.packages]\n\"apt:fixture\" = \"2\" # pin\n",

@@ -12,8 +12,7 @@ use crate::process::{Cwd, Mise};
 use crate::run::{Change, Issue, Outcome, Policy, Run, StageId};
 
 use super::{
-    Step, Versions, child, issue, json, manager, mise_command, probe, probe_offline,
-    record_changes, step,
+    Step, Versions, child, issue, json, manager, mise_command, probe, record_changes, step,
 };
 
 pub(super) type ToolList = BTreeMap<String, Vec<Tool>>;
@@ -35,10 +34,47 @@ pub(super) fn list(run: &Run<'_>, mise: &Mise<'_>) -> Result<ToolList, Issue> {
     json(run, mise_command(run, mise, ["ls", "--current", "--json"]))
 }
 
-/// Like [`list`], but may leave out tools that are not installed.
-fn list_installed(run: &Run<'_>, mise: &Mise<'_>) -> Result<ToolList, Issue> {
-    let bytes = probe_offline(run, mise, &["ls", "--current", "--json"])?;
-    serde_json::from_slice(&bytes).map_err(issue)
+/// Prepare mise for questions about installed tools, before this run installs any.
+///
+/// mise looks up versions for a declared tool that has none installed, which can
+/// wait for the network. Such a tool cannot change these answers, so leave it out.
+pub(super) fn installed_only<'a>(run: &Run<'_>, mise: &Mise<'a>, files: &[u8]) -> Option<Mise<'a>> {
+    #[derive(Deserialize)]
+    struct ConfigFile {
+        #[serde(default)]
+        tools: BTreeSet<String>,
+    }
+
+    let offline = |args: &[&str]| {
+        mise_command(run, mise, args).map(|mut cmd| {
+            cmd.env("MISE_OFFLINE", "1");
+            cmd
+        })
+    };
+    let files: Vec<ConfigFile> = serde_json::from_slice(files).ok()?;
+    let declared: BTreeSet<&str> = files
+        .iter()
+        .flat_map(|file| file.tools.iter().map(String::as_str))
+        .collect();
+    if declared.is_empty() {
+        return None;
+    }
+    let listed: ToolList = json(run, offline(&["ls", "--current", "--json"])).ok()?;
+    let absent: Vec<&str> = declared
+        .into_iter()
+        .filter(|name| {
+            let active = |rows: &Vec<Tool>| rows.iter().any(|row| row.installed == Some(true));
+            !name.contains(',') && !listed.get(*name).is_some_and(active)
+        })
+        .filter(|name| {
+            json::<Vec<String>>(run, offline(&["tool", name, "--installed", "--json"]))
+                .is_ok_and(|versions| versions.is_empty())
+        })
+        .collect();
+    if absent.is_empty() {
+        return None;
+    }
+    Some(mise.with_tool_filter(manager::leave_out(run, mise, &absent)?))
 }
 
 fn snapshot(tools: &ToolList) -> Versions {
@@ -65,13 +101,12 @@ fn run_and_record(
     id: StageId,
     mise: &Mise<'_>,
     baseline: &mut Option<ToolList>,
-    read_after: fn(&Run<'_>, &Mise<'_>) -> Result<ToolList, Issue>,
     cmd: Result<std::process::Command, crate::Fail>,
 ) -> Step {
     let result = child(run, id, cmd, Policy::Ordinary);
     if !run.cancelled()
         && let Some(before) = baseline.take()
-        && let Ok(after) = read_after(run, mise)
+        && let Ok(after) = list(run, mise)
     {
         record_changes(run, id, snapshot(&before), snapshot(&after));
         *baseline = Some(after);
@@ -83,11 +118,16 @@ pub(super) fn update(
     ctx: &Ctx,
     run: &Run<'_>,
     mise: &Mise<'_>,
+    installed_only: &Mise<'_>,
     direct: Option<&manager::Direct>,
 ) -> (bool, bool) {
     let mut baseline = None;
     let installed = step(run, "Install declared mise tools", |id| {
-        baseline = list_installed(run, mise).ok();
+        let command = mise_command(run, mise, ["ls", "--current", "--json"]).map(|mut cmd| {
+            installed_only.filter_tools(&mut cmd);
+            cmd
+        });
+        baseline = json(run, command).ok();
         let mut hints = ctx
             .env
             .get("MISE_DISABLE_HINTS")
@@ -111,8 +151,7 @@ pub(super) fn update(
             }
             cmd
         });
-        // The upgrade exclusions need every declaration, including missing tools.
-        let result = run_and_record(run, id, mise, &mut baseline, list, cmd);
+        let result = run_and_record(run, id, mise, &mut baseline, cmd);
         if shims.is_some() {
             // Refreshing live shims is an intervening operation.
             baseline = None;
@@ -135,14 +174,7 @@ pub(super) fn update(
             if let Some(direct) = direct {
                 args.extend(["--exclude".to_owned(), direct.tool.clone()]);
             }
-            run_and_record(
-                run,
-                id,
-                mise,
-                &mut baseline,
-                list_installed,
-                mise_command(run, mise, &args),
-            )
+            run_and_record(run, id, mise, &mut baseline, mise_command(run, mise, &args))
         }) == Some(Outcome::Completed);
     (installed, upgraded)
 }
@@ -245,12 +277,13 @@ pub(super) enum ManagerBaseline {
 }
 
 pub(super) fn probe_path(run: &Run<'_>, mise: &Mise<'_>, args: &[&str]) -> Option<PathBuf> {
-    let mut bytes = if args.first() == Some(&"which") {
-        probe_offline(run, mise, args)
-    } else {
-        probe(run, mise_command(run, mise, args))
-    }
-    .ok()?;
+    let command = mise_command(run, mise, args).map(|mut cmd| {
+        if args.first() == Some(&"which") {
+            mise.filter_tools(&mut cmd);
+        }
+        cmd
+    });
+    let mut bytes = probe(run, command).ok()?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }

@@ -13,7 +13,7 @@ use crate::process::{Cwd, Mise};
 use crate::run::{Change, Outcome, Run};
 
 use super::tools::{self, Tool};
-use super::{json, mise_command, probe_offline, step};
+use super::{json, mise_command, step};
 
 const TOOL: &str = "github:EzraCerpac/dots";
 const RELEASES: &str = "https://github.com/EzraCerpac/dots/releases";
@@ -78,21 +78,30 @@ pub(super) fn direct(run: &Run<'_>, mise: &Mise<'_>, files: &[u8]) -> Option<Dir
         }
     }
 
-    // mise's install command has no --exclude. Preserve the effective filter:
-    // an allowlist takes precedence over the blocklist, even if it is empty.
-    let install_filter = if let Some(value) = setting("enable_tools") {
-        let mut allowed: Vec<String> = serde_json::from_str(&value).ok()?;
-        allowed.retain(|name| !name.eq_ignore_ascii_case(tool));
-        ("MISE_ENABLE_TOOLS", allowed.join(","))
-    } else {
-        let mut disabled: Vec<String> = serde_json::from_str(&setting("disable_tools")?).ok()?;
-        disabled.push(tool.to_owned());
-        ("MISE_DISABLE_TOOLS", disabled.join(","))
-    };
+    // mise's install command has no --exclude.
     Some(Direct {
         tool: tool.to_owned(),
-        install_filter,
+        install_filter: leave_out(run, mise, &[tool])?,
     })
+}
+
+/// The setting that makes mise ignore these tools. Preserve the effective filter:
+/// an allowlist takes precedence over the blocklist, even if it is empty.
+pub(super) fn leave_out(
+    run: &Run<'_>,
+    mise: &Mise<'_>,
+    tools: &[&str],
+) -> Option<(&'static str, String)> {
+    let setting = |name| tools::text(run, mise_command(run, mise, ["settings", "get", name]));
+    if let Some(value) = setting("enable_tools") {
+        let mut allowed: Vec<String> = serde_json::from_str(&value).ok()?;
+        allowed.retain(|name| !tools.iter().any(|tool| name.eq_ignore_ascii_case(tool)));
+        Some(("MISE_ENABLE_TOOLS", allowed.join(",")))
+    } else {
+        let mut disabled: Vec<String> = serde_json::from_str(&setting("disable_tools")?).ok()?;
+        disabled.extend(tools.iter().map(|&tool| tool.to_owned()));
+        Some(("MISE_DISABLE_TOOLS", disabled.join(",")))
+    }
 }
 
 pub(super) fn update(ctx: &Ctx, run: &Run<'_>, before: Direct) {
@@ -112,9 +121,17 @@ pub(super) fn update(ctx: &Ctx, run: &Run<'_>, before: Direct) {
                 return None;
             }
             let running = env!("CARGO_PKG_VERSION").parse::<Version>().ok()?;
-            let installed =
-                probe_offline(run, &mise, &["ls", "--installed", "--json", &direct.tool]).ok()?;
-            let installed: Vec<Installed> = serde_json::from_slice(&installed).ok()?;
+            let installed: Vec<Installed> = json(
+                run,
+                mise_command(run, &mise, ["ls", "--installed", "--json", &direct.tool]).map(
+                    |mut cmd| {
+                        // Do not wait for the versions of other tools.
+                        cmd.env("MISE_ENABLE_TOOLS", &direct.tool);
+                        cmd
+                    },
+                ),
+            )
+            .ok()?;
             let release = latest_release()?;
             if release.cmp_precedence(&running).is_le()
                 || installed

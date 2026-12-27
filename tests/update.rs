@@ -848,50 +848,64 @@ fn new_manager_filtered_install_reports_failed_shim_refresh() {
 }
 
 #[test]
-fn new_questions_about_installed_tools_do_not_wait_for_the_network() {
+fn new_questions_before_the_install_leave_out_tools_without_an_installed_version() {
     let fixture = Fixture::new();
     fixture.write(
         "config.toml",
         "[vars]\ndots_profiles = 'laptop'\n[tools]\n'github:EzraCerpac/dots' = 'latest'\n",
     );
-    fixture.executable(
-        &fixture.world.root().join("dots/hooks/update.d/10-mode"),
-        "#!/bin/sh\necho \"${MISE_OFFLINE-unset}\" > hook-mode\n",
+    let config = fixture.world.root().join("config.toml");
+    fixture.write(
+        "config-files.json",
+        &serde_json::json!([{
+            "path": config,
+            "tools": ["present", "unresolved", "failed", "malformed", "absent", "github:EzraCerpac/dots"]
+        }])
+        .to_string(),
     );
-    for caller in [None, Some(""), Some("0"), Some("1")] {
-        let mut command = fixture.command();
-        command.env_remove("MISE_OFFLINE").args(["--plain", "up"]);
-        if let Some(value) = caller {
-            command.env("MISE_OFFLINE", value);
-        }
-        fixture.run_command(&mut command, 0);
-        let caller = caller.unwrap_or("unset");
-        let root = fixture.world.root();
-        assert_eq!(
-            fs::read_to_string(root.join("hook-mode")).unwrap(),
-            format!("{caller}\n")
-        );
-        let modes = fs::read_to_string(root.join("network-modes")).unwrap();
-        fs::remove_file(root.join("network-modes")).unwrap();
-        let mode = |args: &str| {
-            modes
-                .lines()
-                .filter_map(|line| line.split_once(' '))
-                .filter(|(_, call)| call.starts_with(args))
-                .map(|(mode, _)| mode)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(mode("which dots"), ["1"], "{modes}");
-        // The first list looks for a missing dots, which an offline one may leave out.
-        assert_eq!(
-            mode("ls --current --json"),
-            [caller, "1", caller, "1"],
-            "{modes}"
-        );
-        for native in ["install", "upgrade", "exec"] {
-            assert_eq!(mode(native), [caller], "{modes}");
-        }
+    fixture.write(
+        "tools-before.json",
+        r#"{"present":[{"version":"1","requested_version":"latest","active":true,"installed":true}]}"#,
+    );
+    fixture.write("manager-policy", "");
+    fixture.write("tool-filters", "");
+    fixture.executable(
+        &fixture.world.root().join("dots/hooks/update.d/10-filter"),
+        "#!/bin/sh\nprintf '%s' \"${MISE_DISABLE_TOOLS-unset}\" > hook-filter\n",
+    );
+    fixture.run(0);
+
+    let root = fixture.world.root();
+    let asked = fs::read_to_string(root.join("tool-filters")).unwrap();
+    let filters = |args: &str| {
+        asked
+            .lines()
+            .filter_map(|line| line.split_once('|'))
+            .filter(|(_, call)| call.starts_with(args))
+            .map(|(filter, _)| filter)
+            .collect::<Vec<_>>()
+    };
+    let left_out = "unrelated,absent";
+    if cfg!(target_os = "macos") {
+        assert_eq!(filters("which ruby"), [left_out], "{asked}");
     }
+    assert_eq!(filters("which dots"), [left_out], "{asked}");
+    // The survey, the search for a missing dots, then before and after changes.
+    assert_eq!(
+        filters("ls --current"),
+        ["", "", left_out, "", "", ""],
+        "{asked}"
+    );
+    assert_eq!(filters("upgrade"), [""], "{asked}");
+    assert_eq!(
+        filters("install"),
+        ["unrelated,github:EzraCerpac/dots"],
+        "{asked}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("hook-filter")).unwrap(),
+        "unset"
+    );
 }
 
 #[test]

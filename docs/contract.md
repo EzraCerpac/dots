@@ -908,13 +908,16 @@ A missing or unknown shell, or any other argument, prints usage on stderr and ex
 From 0.5, `-h` and `--help` behave as [Global syntax](#global-syntax) describes; 0.4.0 treats them as an unknown shell.
 
 Homebrew puts the scripts in its standard completion locations, and upgrades them there: `dots` for Bash, `_dots` for Zsh and `dots.fish` for Fish.
-When `dots` comes from mise, a release binary or Cargo, or runs in a Homebrew shell that does not load completions on its own, the user adds one line to the shell's interactive startup:
+When `dots` comes from mise, a release binary or Cargo, or runs in a Homebrew shell that does not load completions on its own, the user adds one line for the shell:
 
-| Shell | Startup file | Line to add |
+| Shell | File | Line to add |
 | --- | --- | --- |
-| Fish | `~/.config/fish/config.fish` | `dots completions fish \| source` |
-| Zsh | `~/.zshrc`, after `compinit` | `source <(dots completions zsh)` |
-| Bash | `~/.bashrc` | `eval "$(dots completions bash)"` |
+| Fish | `~/.config/fish/completions/dots.fish` | `dots completions fish 2>/dev/null \| source` |
+| Zsh | `~/.zshrc`, after `compinit` | `_dots_load() { source <(dots completions zsh) && _dots "$@" } 2>/dev/null; compdef _dots_load dots` |
+| Bash | `~/.bashrc` | `eval "$(MISE_OFFLINE=1 dots completions bash)"` |
+
+Fish and Zsh then load the script when a `dots` command is first completed, so it adds nothing to their startup.
+Bash loads it at startup, where `MISE_OFFLINE=1` keeps a mise shim from waiting for the network.
 
 For a Bash login shell, the login profile either sources `~/.bashrc` or contains the loader itself.
 From then on, every new shell completes with the active release.

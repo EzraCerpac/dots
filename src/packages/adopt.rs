@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CString, OsString};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use nix::libc;
 use sha2::{Digest, Sha256};
@@ -176,27 +177,57 @@ fn config_name(name: &str) -> bool {
     })
 }
 
-fn references(ctx: &Ctx, paths: &Paths) -> Result<Vec<(PathBuf, bool)>, Fail> {
-    let root = ctx.root.path();
+/// What one pass over the declarations has read. The preparation step shares a
+/// scan between its files; every check before a write starts a fresh one.
+#[derive(Default)]
+pub struct Scan {
+    configs: Option<BTreeMap<PathBuf, Option<DocumentMut>>>,
+    parents: Parents,
+}
+
+/// Physical locations of declared parent directories.
+type Parents = HashMap<PathBuf, PathBuf>;
+
+fn config_files(root: &Path) -> Result<BTreeMap<PathBuf, Option<DocumentMut>>, Fail> {
     let dir = fs::read_dir(root).map_err(|error| refusal(root, error))?;
-    let mut configs = BTreeSet::new();
+    let mut configs = BTreeMap::new();
     for entry in dir {
         let entry = entry.map_err(|error| refusal(root, error))?;
         if entry.file_name().to_str().is_some_and(config_name) {
             let path = physical(&entry.path()).map_err(|error| refusal(&entry.path(), error))?;
-            configs.insert(path);
+            configs.insert(path, None);
         }
     }
+    Ok(configs)
+}
+
+fn read_config(path: &Path) -> Result<DocumentMut, Fail> {
+    fs::read_to_string(path)
+        .map_err(|error| refusal(path, error))?
+        .parse()
+        .map_err(|error: toml_edit::TomlError| refusal(path, error.message()))
+}
+
+fn references(ctx: &Ctx, paths: &Paths, scan: &mut Scan) -> Result<Vec<(PathBuf, bool)>, Fail> {
+    let root = ctx.root.path();
+    let Scan { configs, parents } = scan;
+    let configs = match configs {
+        Some(configs) => configs,
+        None => configs.insert(config_files(root)?),
+    };
     let mut found = Vec::new();
-    for path in configs {
-        let text = fs::read_to_string(&path).map_err(|error| refusal(&path, error))?;
-        let doc: DocumentMut = text
-            .parse()
-            .map_err(|error: toml_edit::TomlError| refusal(&path, error.message()))?;
-        if let Some(table) = edit::table(&doc, DOTFILES)? {
+    // Read each file when the pass reaches it, so the first problem is reported.
+    for (path, doc) in configs {
+        let doc = match doc {
+            Some(doc) => doc,
+            None => doc.insert(read_config(path)?),
+        };
+        if let Some(table) = edit::table(doc, DOTFILES)? {
             for (key, item) in table.iter() {
-                let target = declared(&paths.home, &paths.home, key, &path)?;
-                if same_name(&target, &paths.target) || uses_paths(item, root, paths, &path)? {
+                let target = declared(&paths.home, &paths.home, key, path, parents)?;
+                if same_name(&target, &paths.target)
+                    || uses_paths(item, root, paths, path, parents)?
+                {
                     let exact = key == paths.key
                         && item.as_table_like().is_some_and(|record| {
                             record.len() == 2
@@ -216,7 +247,13 @@ fn has_template_opener(value: &str) -> bool {
     value.contains("{{") || value.contains("{%")
 }
 
-fn declared(base: &Path, home: &Path, value: &str, config: &Path) -> Result<PathBuf, Fail> {
+fn declared(
+    base: &Path,
+    home: &Path,
+    value: &str,
+    config: &Path,
+    parents: &mut Parents,
+) -> Result<PathBuf, Fail> {
     if has_template_opener(value) {
         return Err(refusal(
             config,
@@ -232,9 +269,13 @@ fn declared(base: &Path, home: &Path, value: &str, config: &Path) -> Result<Path
     let filename = path
         .file_name()
         .ok_or_else(|| refusal(config, "invalid dotfile path"))?;
-    physical(parent)
-        .map(|parent| parent.join(filename))
-        .map_err(|error| refusal(config, error))
+    if let Some(resolved) = parents.get(parent) {
+        return Ok(resolved.join(filename));
+    }
+    let resolved = physical(parent).map_err(|error| refusal(config, error))?;
+    let path = resolved.join(filename);
+    parents.insert(parent.into(), resolved);
+    Ok(path)
 }
 
 fn same_name(first: &Path, second: &Path) -> bool {
@@ -272,9 +313,21 @@ fn same_name(first: &Path, second: &Path) -> bool {
     false
 }
 
-fn uses_paths(item: &Item, root: &Path, paths: &Paths, config: &Path) -> Result<bool, Fail> {
-    fn matches(value: &str, root: &Path, paths: &Paths, config: &Path) -> Result<bool, Fail> {
-        let declared = declared(root, &paths.home, value, config)?;
+fn uses_paths(
+    item: &Item,
+    root: &Path,
+    paths: &Paths,
+    config: &Path,
+    parents: &mut Parents,
+) -> Result<bool, Fail> {
+    fn matches(
+        value: &str,
+        root: &Path,
+        paths: &Paths,
+        config: &Path,
+        parents: &mut Parents,
+    ) -> Result<bool, Fail> {
+        let declared = declared(root, &paths.home, value, config, parents)?;
         if same_name(&declared, &paths.source) {
             return Ok(true);
         }
@@ -291,30 +344,31 @@ fn uses_paths(item: &Item, root: &Path, paths: &Paths, config: &Path) -> Result<
         root: &Path,
         paths: &Paths,
         config: &Path,
+        parents: &mut Parents,
     ) -> Result<bool, Fail> {
         if let Some(target) = table.get("target").and_then(Item::as_str)
             && same_name(
-                &declared(&paths.home, &paths.home, target, config)?,
+                &declared(&paths.home, &paths.home, target, config, parents)?,
                 &paths.target,
             )
         {
             return Ok(true);
         }
         if let Some(source) = table.get("source").and_then(Item::as_str)
-            && matches(source, root, paths, config)?
+            && matches(source, root, paths, config, parents)?
         {
             return Ok(true);
         }
         if let Some(variants) = table.get("variants") {
             if let Some(variants) = variants.as_array() {
                 for variant in variants.iter().filter_map(Value::as_inline_table) {
-                    if record(variant, root, paths, config)? {
+                    if record(variant, root, paths, config, parents)? {
                         return Ok(true);
                     }
                 }
             } else if let Some(variants) = variants.as_array_of_tables() {
                 for variant in variants.iter() {
-                    if record(variant, root, paths, config)? {
+                    if record(variant, root, paths, config, parents)? {
                         return Ok(true);
                     }
                 }
@@ -323,25 +377,35 @@ fn uses_paths(item: &Item, root: &Path, paths: &Paths, config: &Path) -> Result<
         Ok(false)
     }
     if let Some(table) = item.as_table_like() {
-        record(table, root, paths, config)
+        record(table, root, paths, config, parents)
     } else if let Some(path) = item.as_str() {
-        matches(path, root, paths, config)
+        matches(path, root, paths, config, parents)
     } else {
         Ok(false)
     }
 }
 
-fn ignored(ctx: &Ctx, run: &Run<'_>, paths: &Paths) -> Result<bool, Fail> {
+/// Whether Git ignores the first of `keys`. The answers Git gives for the later
+/// keys are kept, so that they need no process of their own.
+fn ignored(
+    ctx: &Ctx,
+    run: &Run<'_>,
+    keys: &[String],
+    answers: &mut HashMap<String, bool>,
+) -> Result<bool, Fail> {
+    let key = &keys[0];
+    if let Some(ignored) = answers.get(key) {
+        return Ok(*ignored);
+    }
     let root = ctx.root.path();
     let git = || ctx.command("git", Cwd::Root);
-    let probe = |cmd| {
-        run.probe(cmd).map_err(|error| {
-            Fail::new(
-                1,
-                format!("git could not check ignore rules for add FILE: {error}"),
-            )
-        })
+    let failed = |error: io::Error| {
+        Fail::new(
+            1,
+            format!("git could not check ignore rules for add FILE: {error}"),
+        )
     };
+    let probe = |cmd: Command| run.probe(cmd).map_err(failed);
     let mut repo = git()?;
     repo.args(["rev-parse", "--show-toplevel"]);
     let result = probe(repo)?;
@@ -375,34 +439,53 @@ fn ignored(ctx: &Ctx, run: &Run<'_>, paths: &Paths) -> Result<bool, Fail> {
             .arg("--work-tree")
             .arg(root);
     }
-    check.args([
-        "check-ignore",
-        "--no-index",
-        "--quiet",
-        "--",
-        &paths.source_key,
-    ]);
-    match probe(check)?.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(Fail::new(
-            1,
-            "git could not check ignore rules for add FILE",
-        )),
+    check.args(["check-ignore", "--no-index"]);
+    let unanswered = || Fail::new(1, "git could not check ignore rules for add FILE");
+    // A batch is no use to the last file. On macOS Git composes Unicode names in
+    // arguments but not on standard input, so those files are asked one by one.
+    if keys.len() == 1 || !key.is_ascii() {
+        check.args(["--quiet", "--", key]);
+        return match probe(check)?.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(unanswered()),
+        };
     }
+    let batch: Vec<_> = keys.iter().filter(|key| key.is_ascii()).collect();
+    let mut input = tempfile::tempfile().map_err(failed)?;
+    for key in &batch {
+        write!(input, "{key}\0").map_err(failed)?;
+    }
+    input.rewind().map_err(failed)?;
+    check.args(["--verbose", "--non-matching", "-z", "--stdin"]);
+    let output = run
+        .probe_with_stdin(check, Stdio::from(input))
+        .map_err(failed)?;
+    // Each answer is source, line, pattern and path. Git stops at a path it
+    // cannot check; the paths after it are asked again when their turn comes.
+    let fields: Vec<_> = output.stdout.split(|byte| *byte == 0).collect();
+    for (key, [_, _, pattern, path]) in batch.into_iter().zip(fields.as_chunks::<4>().0) {
+        if *path != key.as_bytes() {
+            break;
+        }
+        let ignored = !pattern.is_empty() && !pattern.starts_with(b"!");
+        answers.insert(key.clone(), ignored);
+    }
+    answers.get(key).copied().ok_or_else(unanswered)
 }
 
 fn preflight_add(
     ctx: &Ctx,
-    run: &Run<'_>,
     paths: &Paths,
     config: &Path,
+    scan: &mut Scan,
+    ignored: impl FnOnce() -> Result<bool, Fail>,
 ) -> Result<Option<Entry>, Fail> {
     let existing = snapshot(&paths.target)
         .map_err(|error| refusal(&paths.target, error))?
         .ok_or_else(|| refusal(&paths.target, "target file is missing"))?;
     let source = snapshot(&paths.source).map_err(|error| refusal(&paths.source, error))?;
-    let records = references(ctx, paths)?;
+    let records = references(ctx, paths, scan)?;
     if is_link(paths, &existing)
         && source.as_ref().is_some_and(Entry::is_regular)
         && records == [(config.to_owned(), true)]
@@ -434,7 +517,7 @@ fn preflight_add(
             ),
         ));
     }
-    if ignored(ctx, run, paths)? {
+    if ignored()? {
         return Err(refusal(
             &paths.source,
             "the configuration's Git rules ignore this source",
@@ -464,11 +547,42 @@ fn is_credential_path(key: &str) -> bool {
         .is_some_and(|name| !name.contains('/') && !name.ends_with(".pub"))
 }
 
-pub fn prepare_add(
+pub fn prepare_adds(
     ctx: &Ctx,
     run: &Run<'_>,
+    files: Vec<Option<Paths>>,
+    config: &Path,
+) -> Result<Vec<Option<Adoption>>, Fail> {
+    let keys: Vec<_> = files
+        .iter()
+        .flatten()
+        .map(|paths| paths.source_key.clone())
+        .collect();
+    let mut remaining = keys.as_slice();
+    let mut answers = HashMap::new();
+    let mut scan = Scan::default();
+    files
+        .into_iter()
+        .map(|file| {
+            let Some(paths) = file else {
+                return Ok(None);
+            };
+            let from_here = remaining;
+            remaining = &remaining[1..];
+            prepare_add(ctx, paths, config, &mut scan, || {
+                ignored(ctx, run, from_here, &mut answers)
+            })
+            .map(Some)
+        })
+        .collect()
+}
+
+fn prepare_add(
+    ctx: &Ctx,
     paths: Paths,
     config: &Path,
+    scan: &mut Scan,
+    ignored: impl FnOnce() -> Result<bool, Fail>,
 ) -> Result<Adoption, Fail> {
     if has_template_opener(&paths.key) {
         return Err(Fail::usage(format!(
@@ -482,7 +596,7 @@ pub fn prepare_add(
             paths.target.display()
         )));
     }
-    let original = preflight_add(ctx, run, &paths, config)?;
+    let original = preflight_add(ctx, &paths, config, scan, ignored)?;
     Ok(Adoption {
         paths,
         config: config.into(),
@@ -502,7 +616,7 @@ impl Adoption {
             return Ok(());
         };
         verify_target_parent(&paths)?;
-        if !references(ctx, &paths)?.is_empty() {
+        if !references(ctx, &paths, &mut Scan::default())?.is_empty() {
             return Err(Fail::new(
                 1,
                 format!("a declaration appeared for {}", paths.key),
@@ -586,8 +700,13 @@ pub struct Removal {
     source: Entry,
 }
 
-pub fn prepare_remove(ctx: &Ctx, paths: Paths, selected: Option<&Path>) -> Result<Removal, Fail> {
-    let records = references(ctx, &paths)?;
+pub fn prepare_remove(
+    ctx: &Ctx,
+    paths: Paths,
+    selected: Option<&Path>,
+    scan: &mut Scan,
+) -> Result<Removal, Fail> {
+    let records = references(ctx, &paths, scan)?;
     let [(config, true)] = records.as_slice() else {
         return Err(reconcile(
             &paths,
@@ -649,7 +768,8 @@ impl Removal {
         verify_source_parents(ctx.root.path(), &paths.source)
             .map_err(|error| Fail::new(1, error.diagnostic))?;
         let mut edit = Edit::open(&config).map_err(|error| Fail::new(1, error.diagnostic))?;
-        if references(ctx, &paths).map_err(|error| Fail::new(1, error.diagnostic))?
+        if references(ctx, &paths, &mut Scan::default())
+            .map_err(|error| Fail::new(1, error.diagnostic))?
             != [(config.clone(), true)]
         {
             return Err(Fail::new(
@@ -802,7 +922,7 @@ fn remove_owned(path: &Path, expected: &Entry) -> Result<(), Fail> {
 }
 
 fn retract_source(ctx: &Ctx, paths: &Paths, expected: &Entry) -> Result<(), Fail> {
-    let records = references(ctx, paths)?;
+    let records = references(ctx, paths, &mut Scan::default())?;
     let target = snapshot(&paths.target)
         .map_err(|error| io_fail("could not inspect", &paths.target, error))?;
     if !records.is_empty() || target.as_ref().is_some_and(|target| is_link(paths, target)) {
@@ -1150,7 +1270,7 @@ mod tests {
         symlink(&source, &target).unwrap();
         let original = fs::metadata(&source).unwrap();
         let mut writer = fs::OpenOptions::new().append(true).open(&source).unwrap();
-        let removal = prepare_remove(&ctx, paths, None).unwrap();
+        let removal = prepare_remove(&ctx, paths, None, &mut Scan::default()).unwrap();
         let source_path = source.clone();
         edit::tests::on_next_exchange(move || {
             // The first exchange replaces the symlink. The second edits the

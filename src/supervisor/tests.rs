@@ -725,7 +725,17 @@ fn cancelled_group_with_a_survivor_gets_the_full_escalation() {
             wait_until(|| probe.poll(true, false).unwrap().is_some()),
             "{case}"
         );
-        assert!(!groups::has_live(group, None).unwrap(), "{case}");
+        // Linux reports ESRCH for a dead member that is reaped while it is read.
+        assert!(
+            wait_until(|| match groups::has_live(group, None) {
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => false,
+                result => {
+                    assert!(!result.unwrap(), "{case}");
+                    true
+                }
+            }),
+            "{case}"
+        );
         drop(probe);
         let state = supervisor.state();
         assert!(state.children.is_empty(), "{case}");

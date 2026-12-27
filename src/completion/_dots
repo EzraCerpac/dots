@@ -3,8 +3,9 @@
 # For autoloading, put _dots on fpath before compinit.
 
 # The program behind a mise shim, or empty. The shim starts mise on every Tab, so
-# skip it while PATH still selects the dots it selected when this was loaded.
+# reuse its selection only in the load directory with the same launcher.
 typeset -g _dots_direct=@DIRECT@
+typeset -g _dots_pwd=$PWD
 typeset -g _dots_launcher=${_dots_direct:+${commands[dots]-}}
 
 _dots() {
@@ -18,7 +19,7 @@ _dots() {
     done
     args+=( "${(Q)PREFIX}" )
     local reply bin=dots
-    if [[ -x $_dots_direct && ${commands[dots]-} == "$_dots_launcher" ]]; then
+    if [[ $PWD == "$_dots_pwd" && -x $_dots_direct && ${commands[dots]-} == "$_dots_launcher" ]]; then
         bin=$_dots_direct
     fi
     reply=$(command "$bin" __complete zsh "${args[@]}" 2>/dev/null) || return 1

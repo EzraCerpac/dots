@@ -12,7 +12,7 @@ use std::thread;
 use crate::config::{Exceptions, Vars, selection};
 use crate::history::{self, Checkpoint};
 use crate::hooks::exceptions;
-use crate::process::Mise;
+use crate::process::{Mise, ask_offline};
 use crate::receipt;
 use crate::report;
 use crate::run::{Change, Issue, Outcome, Policy, Run, Sink, StageId, exit_code};
@@ -326,6 +326,17 @@ fn probe(run: &Run<'_>, cmd: Result<Command, Fail>) -> Result<Vec<u8>, Issue> {
         return Err(issue("Update cancelled."));
     }
     let output = run.probe(cmd.map_err(issue)?).map_err(issue)?;
+    probe_output(output)
+}
+
+/// Ask about installed tools; see [`ask_offline`].
+fn probe_offline(run: &Run<'_>, mise: &Mise<'_>, args: &[&str]) -> Result<Vec<u8>, Issue> {
+    if run.cancelled() {
+        return Err(issue("Update cancelled."));
+    }
+    let output = ask_offline(|| mise_command(run, mise, args), |cmd| run.probe(cmd))
+        .map_err(issue)?
+        .map_err(issue)?;
     probe_output(output)
 }
 

@@ -848,6 +848,53 @@ fn new_manager_filtered_install_reports_failed_shim_refresh() {
 }
 
 #[test]
+fn new_questions_about_installed_tools_do_not_wait_for_the_network() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "config.toml",
+        "[vars]\ndots_profiles = 'laptop'\n[tools]\n'github:EzraCerpac/dots' = 'latest'\n",
+    );
+    fixture.executable(
+        &fixture.world.root().join("dots/hooks/update.d/10-mode"),
+        "#!/bin/sh\necho \"${MISE_OFFLINE-unset}\" > hook-mode\n",
+    );
+    for caller in [None, Some(""), Some("0"), Some("1")] {
+        let mut command = fixture.command();
+        command.env_remove("MISE_OFFLINE").args(["--plain", "up"]);
+        if let Some(value) = caller {
+            command.env("MISE_OFFLINE", value);
+        }
+        fixture.run_command(&mut command, 0);
+        let caller = caller.unwrap_or("unset");
+        let root = fixture.world.root();
+        assert_eq!(
+            fs::read_to_string(root.join("hook-mode")).unwrap(),
+            format!("{caller}\n")
+        );
+        let modes = fs::read_to_string(root.join("network-modes")).unwrap();
+        fs::remove_file(root.join("network-modes")).unwrap();
+        let mode = |args: &str| {
+            modes
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .filter(|(_, call)| call.starts_with(args))
+                .map(|(mode, _)| mode)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mode("which dots"), ["1"], "{modes}");
+        // The first list looks for a missing dots, which an offline one may leave out.
+        assert_eq!(
+            mode("ls --current --json"),
+            [caller, "1", caller, "1"],
+            "{modes}"
+        );
+        for native in ["install", "upgrade", "exec"] {
+            assert_eq!(mode(native), [caller], "{modes}");
+        }
+    }
+}
+
+#[test]
 fn new_cancel_reaps_the_configuration_probe_and_its_child() {
     let fixture = Fixture::new();
     fixture.write("block-config-lookup", "");

@@ -13,7 +13,7 @@ use crate::process::{Cwd, Mise};
 use crate::run::{Change, Outcome, Run};
 
 use super::tools::{self, Tool};
-use super::{json, mise_command, step};
+use super::{json, mise_command, probe_offline, step};
 
 const TOOL: &str = "github:EzraCerpac/dots";
 const RELEASES: &str = "https://github.com/EzraCerpac/dots/releases";
@@ -112,11 +112,9 @@ pub(super) fn update(ctx: &Ctx, run: &Run<'_>, before: Direct) {
                 return None;
             }
             let running = env!("CARGO_PKG_VERSION").parse::<Version>().ok()?;
-            let installed: Vec<Installed> = json(
-                run,
-                mise_command(run, &mise, ["ls", "--installed", "--json", &direct.tool]),
-            )
-            .ok()?;
+            let installed =
+                probe_offline(run, &mise, &["ls", "--installed", "--json", &direct.tool]).ok()?;
+            let installed: Vec<Installed> = serde_json::from_slice(&installed).ok()?;
             let release = latest_release()?;
             if release.cmp_precedence(&running).is_le()
                 || installed

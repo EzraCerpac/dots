@@ -9,6 +9,7 @@ done
 case "${MISE_GLOBAL_CONFIG_FILE-}" in ""|"$HOME"/*) ;; *) exit 75 ;; esac
 [ "$MISE_CONFIG_DIR" = "$DOTS_ROOT" ] || exit 75
 cd "$DOTS_ROOT"
+printf '%s %s\n' "${MISE_OFFLINE-unset}" "$*" >> network-modes
 while [ "$#" -gt 0 ]; do
     case "$1" in -C|-E) shift 2;; --quiet) shift;; *) break;; esac
 done
@@ -48,16 +49,17 @@ case "${1-}" in
         esac
         ;;
     which)
+        not_found() { printf 'mise ERROR %s is not a mise bin.\n' "$1" >&2; exit 1; }
         case "$2" in
             jq) command -v jq ;;
-            dots) printf 'manager lookup\n' >> calls; exit 1 ;;
+            dots) printf 'manager lookup\n' >> calls; not_found dots ;;
             ruby)
-                [ -f block-ruby-lookup ] || exit 1
+                [ -f block-ruby-lookup ] || not_found ruby
                 [ "${MISE_ENV-}" = laptop,host-fixture,extra ] || exit 79
                 printf '%s\n' "$$" > ruby-ready
                 exec /bin/sleep 30
                 ;;
-            *) exit 1 ;;
+            *) not_found "$2" ;;
         esac
         ;;
     ls)

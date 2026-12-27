@@ -12,7 +12,8 @@ use crate::process::{Cwd, Mise};
 use crate::run::{Change, Issue, Outcome, Policy, Run, StageId};
 
 use super::{
-    Step, Versions, child, issue, json, manager, mise_command, probe, record_changes, step,
+    Step, Versions, child, issue, json, manager, mise_command, probe, probe_offline,
+    record_changes, step,
 };
 
 pub(super) type ToolList = BTreeMap<String, Vec<Tool>>;
@@ -32,6 +33,12 @@ pub(super) struct Tool {
 
 pub(super) fn list(run: &Run<'_>, mise: &Mise<'_>) -> Result<ToolList, Issue> {
     json(run, mise_command(run, mise, ["ls", "--current", "--json"]))
+}
+
+/// Like [`list`], but may leave out tools that are not installed.
+fn list_installed(run: &Run<'_>, mise: &Mise<'_>) -> Result<ToolList, Issue> {
+    let bytes = probe_offline(run, mise, &["ls", "--current", "--json"])?;
+    serde_json::from_slice(&bytes).map_err(issue)
 }
 
 fn snapshot(tools: &ToolList) -> Versions {
@@ -58,12 +65,13 @@ fn run_and_record(
     id: StageId,
     mise: &Mise<'_>,
     baseline: &mut Option<ToolList>,
+    read_after: fn(&Run<'_>, &Mise<'_>) -> Result<ToolList, Issue>,
     cmd: Result<std::process::Command, crate::Fail>,
 ) -> Step {
     let result = child(run, id, cmd, Policy::Ordinary);
     if !run.cancelled()
         && let Some(before) = baseline.take()
-        && let Ok(after) = list(run, mise)
+        && let Ok(after) = read_after(run, mise)
     {
         record_changes(run, id, snapshot(&before), snapshot(&after));
         *baseline = Some(after);
@@ -79,7 +87,7 @@ pub(super) fn update(
 ) -> (bool, bool) {
     let mut baseline = None;
     let installed = step(run, "Install declared mise tools", |id| {
-        baseline = list(run, mise).ok();
+        baseline = list_installed(run, mise).ok();
         let mut hints = ctx
             .env
             .get("MISE_DISABLE_HINTS")
@@ -103,7 +111,8 @@ pub(super) fn update(
             }
             cmd
         });
-        let result = run_and_record(run, id, mise, &mut baseline, cmd);
+        // The upgrade exclusions need every declaration, including missing tools.
+        let result = run_and_record(run, id, mise, &mut baseline, list, cmd);
         if shims.is_some() {
             // Refreshing live shims is an intervening operation.
             baseline = None;
@@ -126,7 +135,14 @@ pub(super) fn update(
             if let Some(direct) = direct {
                 args.extend(["--exclude".to_owned(), direct.tool.clone()]);
             }
-            run_and_record(run, id, mise, &mut baseline, mise_command(run, mise, &args))
+            run_and_record(
+                run,
+                id,
+                mise,
+                &mut baseline,
+                list_installed,
+                mise_command(run, mise, &args),
+            )
         }) == Some(Outcome::Completed);
     (installed, upgraded)
 }
@@ -229,7 +245,12 @@ pub(super) enum ManagerBaseline {
 }
 
 pub(super) fn probe_path(run: &Run<'_>, mise: &Mise<'_>, args: &[&str]) -> Option<PathBuf> {
-    let mut bytes = probe(run, mise_command(run, mise, args.iter().copied())).ok()?;
+    let mut bytes = if args.first() == Some(&"which") {
+        probe_offline(run, mise, args)
+    } else {
+        probe(run, mise_command(run, mise, args))
+    }
+    .ok()?;
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }

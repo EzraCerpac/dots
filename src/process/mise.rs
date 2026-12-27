@@ -1,7 +1,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -213,18 +213,23 @@ impl<'a> Mise<'a> {
 
     #[cfg(target_os = "macos")]
     fn expose_ruby(&self, command: &mut Command, run: Option<&Run<'_>>) -> Result<(), Fail> {
-        let mut probe = self.raw_command()?;
-        if let Some((_, Some(selected))) = command.get_envs().find(|(key, _)| *key == "MISE_ENV") {
-            probe.env("MISE_ENV", selected);
-        }
-        probe.args(["which", "ruby"]);
-        let result = match run {
-            Some(run) => {
-                probe.env("MISE_SELF_UPDATE_AUTO", "false");
-                run.probe(probe)
+        let probe = || {
+            let mut probe = self.raw_command()?;
+            if let Some((_, Some(selected))) =
+                command.get_envs().find(|(key, _)| *key == "MISE_ENV")
+            {
+                probe.env("MISE_ENV", selected);
             }
-            None => probe.output(),
+            if run.is_some() {
+                probe.env("MISE_SELF_UPDATE_AUTO", "false");
+            }
+            probe.args(["which", "ruby"]);
+            Ok(probe)
         };
+        let result = ask_offline(probe, |mut probe| match run {
+            Some(run) => run.probe(probe),
+            None => probe.output(),
+        })?;
         let Ok(output) = result else {
             return Ok(());
         };
@@ -252,6 +257,33 @@ impl<'a> Mise<'a> {
         command.env("PATH", result);
         Ok(())
     }
+}
+
+/// Ask mise about installed tools without waiting for the network.
+///
+/// Installed versions answer alone, except that `sub-N:latest` needs the newest
+/// release, and the configuration may fail to load offline. Then ask as usual.
+pub(crate) fn ask_offline(
+    command: impl Fn() -> Result<Command, Fail>,
+    probe: impl Fn(Command) -> io::Result<Output>,
+) -> Result<io::Result<Output>, Fail> {
+    let mut offline = command()?;
+    if offline.get_envs().any(|(key, value)| {
+        key == "MISE_OFFLINE" && matches!(value.and_then(OsStr::to_str), Some("1" | "true"))
+    }) {
+        return Ok(probe(offline));
+    }
+    offline.env("MISE_OFFLINE", "1");
+    let result = probe(offline);
+    if let Ok(output) = &result {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // `which` fails with this text when no active tool provides the program.
+        let answered = output.status.success() || stderr.contains(" is not a mise bin.");
+        if !answered || stderr.contains("@sub-") {
+            return Ok(probe(command()?));
+        }
+    }
+    Ok(result)
 }
 
 fn on_path(env: &Env, name: &str) -> impl Iterator<Item = PathBuf> {

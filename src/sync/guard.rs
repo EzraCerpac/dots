@@ -88,6 +88,10 @@ pub(super) enum Flush {
 #[cfg(test)]
 thread_local! {
     pub(super) static FULL_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Fails one barrier with an I/O error, after this many that work.
+    #[cfg(target_os = "macos")]
+    pub(super) static FAIL_BARRIER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl Flush {
@@ -96,16 +100,36 @@ impl Flush {
         if matches!(self, Self::Full) {
             FULL_FLUSHES.set(FULL_FLUSHES.get() + 1);
         }
-        // macOS does a full flush instead where the drive has no barrier.
         #[cfg(target_os = "macos")]
-        if matches!(self, Self::Ordered)
-            // SAFETY: the descriptor is open and the command ignores its argument.
-            && unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC, 0) } == 0
-        {
-            return Ok(());
+        if matches!(self, Self::Ordered) {
+            match barrier(file) {
+                // Only a missing barrier may be replaced. The kernel reports a
+                // failed write once, so a second flush would hide it.
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL | libc::EINTR)
+                    ) => {}
+                result => return result,
+            }
         }
         file.sync_all()
     }
+}
+
+/// macOS does a full flush instead where the drive has no barrier.
+#[cfg(target_os = "macos")]
+fn barrier(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    match FAIL_BARRIER.get() {
+        Some(0) => {
+            FAIL_BARRIER.set(None);
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        left => FAIL_BARRIER.set(left.map(|left| left - 1)),
+    }
+    // SAFETY: the descriptor is open and the command ignores its argument.
+    checked(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC, 0) })
 }
 
 pub(super) struct Dir(File, Flush);

@@ -1,5 +1,5 @@
 #compdef dots
-# Load with: source <(dots completions zsh) after compinit.
+# Load with: source <(command dots completions zsh) after compinit.
 # For autoloading, put _dots on fpath before compinit.
 
 # The program behind a mise shim, or empty. The shim starts mise on every Tab, so

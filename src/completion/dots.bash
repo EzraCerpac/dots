@@ -1,4 +1,4 @@
-# Load with: eval "$(dots completions bash)"
+# Load with: eval "$(MISE_OFFLINE=1 command dots completions bash)"
 
 # The program behind a mise shim, or empty. The shim starts mise on every Tab, so
 # skip it while PATH still selects the dots it selected when this was loaded.

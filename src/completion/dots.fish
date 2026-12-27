@@ -1,4 +1,4 @@
-# Load with: dots completions fish | source
+# Load with: command dots completions fish | source
 
 # The program behind a mise shim, or empty. The shim starts mise on every Tab, so
 # skip it while PATH still selects the dots it selected when this was loaded.

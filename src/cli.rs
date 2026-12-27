@@ -154,11 +154,11 @@ pub fn tree() -> Command {
             .after_help(concat!(
                 "Add one line for your shell:\n",
                 "  fish, in ~/.config/fish/completions/dots.fish:\n",
-                "    dots completions fish 2>/dev/null | source\n",
+                "    command dots completions fish 2>/dev/null | source\n",
                 "  zsh, in ~/.zshrc after compinit:\n",
-                "    _dots_load() { source <(dots completions zsh) && _dots \"$@\" } 2>/dev/null; compdef _dots_load dots\n",
+                "    _dots_load() { source <(command dots completions zsh) && _dots \"$@\" } 2>/dev/null; compdef _dots_load dots\n",
                 "  bash, in ~/.bashrc:\n",
-                "    eval \"$(MISE_OFFLINE=1 dots completions bash)\"\n",
+                "    eval \"$(MISE_OFFLINE=1 command dots completions bash)\"\n",
                 "Homebrew installs the scripts in its standard completion locations."
             )))
         .subcommand(sub("reports", "List saved reports")

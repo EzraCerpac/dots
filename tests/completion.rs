@@ -652,12 +652,20 @@ tab
 mv "$INSTALLS/latest" "$INSTALLS/gone"; tab
 mv "$INSTALLS/gone" "$INSTALLS/latest"; tab
 "#;
+    let help = world
+        .world
+        .dots()
+        .args(["completions", "--help"])
+        .output()
+        .unwrap();
+    assert_success(&help);
+    let help = String::from_utf8(help.stdout).unwrap();
     for (shell, flags, setup, change_path) in [
         (
             "bash",
             &["--noprofile", "--norc"][..],
             r#"dots() { echo wrapper; }
-            eval "$(command dots completions bash)"
+            @LOADER@
             tab() { COMP_LINE='dots unins' COMP_POINT=10; _dots_complete dots unins dots; echo "${COMPREPLY[@]}"; }"#,
             r#"PATH="$PWD/later-bin:$PATH"; tab"#,
         ),
@@ -666,19 +674,27 @@ mv "$INSTALLS/gone" "$INSTALLS/latest"; tab
             &["-f"],
             r#"dots() { echo wrapper; }
             compadd() { print -r -- $values; }
-            source <(command dots completions zsh)
-            tab() { words=(dots unins) CURRENT=2 PREFIX=unins SUFFIX=; _dots; }"#,
+            compdef() { handler=$1; }
+            @LOADER@
+            tab() { words=(dots unins) CURRENT=2 PREFIX=unins SUFFIX=; "$handler"; }"#,
             r#"PATH="$PWD/later-bin:$PATH"; tab"#,
         ),
         (
             "fish",
             &["--no-config"],
             r#"function dots; echo wrapper; end
-            command dots completions fish | source
+            @LOADER@
             function tab; complete -C 'dots unins' | string replace -r '\t.*' ''; end"#,
             r#"set -gx PATH "$PWD/later-bin" $PATH; tab"#,
         ),
     ] {
+        let loader = help
+            .lines()
+            .find(|line| line.contains(&format!("command dots completions {shell}")))
+            .unwrap()
+            .trim();
+        assert!(include_str!("../docs/contract.md").contains(&loader.replace('|', r"\|")));
+        let setup = setup.replace("@LOADER@", loader);
         let run = |root: &Path| {
             let _ = fs::remove_file(&log);
             let mut command = world.shell(shell);

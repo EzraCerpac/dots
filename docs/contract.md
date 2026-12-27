@@ -912,9 +912,9 @@ When `dots` comes from mise, a release binary or Cargo, or runs in a Homebrew sh
 
 | Shell | File | Line to add |
 | --- | --- | --- |
-| Fish | `~/.config/fish/completions/dots.fish` | `dots completions fish 2>/dev/null \| source` |
-| Zsh | `~/.zshrc`, after `compinit` | `_dots_load() { source <(dots completions zsh) && _dots "$@" } 2>/dev/null; compdef _dots_load dots` |
-| Bash | `~/.bashrc` | `eval "$(MISE_OFFLINE=1 dots completions bash)"` |
+| Fish | `~/.config/fish/completions/dots.fish` | `command dots completions fish 2>/dev/null \| source` |
+| Zsh | `~/.zshrc`, after `compinit` | `_dots_load() { source <(command dots completions zsh) && _dots "$@" } 2>/dev/null; compdef _dots_load dots` |
+| Bash | `~/.bashrc` | `eval "$(MISE_OFFLINE=1 command dots completions bash)"` |
 
 Fish and Zsh then load the script when a `dots` command is first completed, so it adds nothing to their startup.
 Bash loads it at startup, where `MISE_OFFLINE=1` keeps a mise shim from waiting for the network.

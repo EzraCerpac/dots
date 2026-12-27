@@ -3266,7 +3266,7 @@ impl<'a> Machine<'a> {
         script(
             &wrapper,
             &format!(
-                "case \"$*\" in *' dotfiles apply --yes -- '*) echo \"${{*##* -- }}\" >> {calls};; esac\nexec {mise} \"$@\"",
+                "args=$*\ncase \"$args\" in *' dotfiles apply --yes -- '*) echo \"${{args##* -- }}\" >> {calls};; esac\nexec {mise} \"$@\"",
                 calls = sh(&calls),
                 mise = sh(&self.mise),
             ),
@@ -3335,14 +3335,11 @@ sync_case!(active new_shared_sync_saves_encrypted_history_before_push, || {
             checkpoint = sh(&checkpoint),
         ),
     );
-    machine.source(
-        "config.toml",
-        format!(
-            "{}\n[dotfiles]\n\"~/.fixture-state\" = {{ mode = \"track\", encrypt = true }}\n{}",
-            f.config,
-            link(".fixture-link", "public")
-        ),
+    let config = format!(
+        "{}\n[dotfiles]\n\"~/.fixture-state\" = {{ mode = \"track\", encrypt = true }}\n",
+        f.config
     );
+    machine.source("config.toml", &config);
     machine.source(
         "config.local.toml",
         format!(
@@ -3395,6 +3392,9 @@ sync_case!(active new_shared_sync_saves_encrypted_history_before_push, || {
 
     // A tracked file that changes after sync's own checkpoint, here during the
     // push, is saved by the dotfile apply that follows.
+    let config = config + &link(".fixture-link", "public");
+    machine.source("config.toml", config);
+    machine.sync();
     let state = machine.home.join(".fixture-state");
     f.hook(
         &f.a,

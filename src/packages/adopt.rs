@@ -431,47 +431,58 @@ fn ignored(
             "git could not determine the configuration repository for add FILE",
         ));
     };
-    let mut check = git()?;
-    if let Some(dir) = &isolated {
-        check
-            .arg("--git-dir")
-            .arg(dir.path())
-            .arg("--work-tree")
-            .arg(root);
-    }
-    check.args(["check-ignore", "--no-index"]);
-    let unanswered = || Fail::new(1, "git could not check ignore rules for add FILE");
+    let check = || {
+        let mut check = git()?;
+        if let Some(dir) = &isolated {
+            check
+                .arg("--git-dir")
+                .arg(dir.path())
+                .arg("--work-tree")
+                .arg(root);
+        }
+        check.args(["check-ignore", "--no-index"]);
+        Ok::<_, Fail>(check)
+    };
     // A batch is no use to the last file. On macOS Git composes Unicode names in
     // arguments but not on standard input, so those files are asked one by one.
-    if keys.len() == 1 || !key.is_ascii() {
-        check.args(["--quiet", "--", key]);
-        return match probe(check)?.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(unanswered()),
-        };
-    }
-    let batch: Vec<_> = keys.iter().filter(|key| key.is_ascii()).collect();
-    let mut input = tempfile::tempfile().map_err(failed)?;
-    for key in &batch {
-        write!(input, "{key}\0").map_err(failed)?;
-    }
-    input.rewind().map_err(failed)?;
-    check.args(["--verbose", "--non-matching", "-z", "--stdin"]);
-    let output = run
-        .probe_with_stdin(check, Stdio::from(input))
-        .map_err(failed)?;
-    // Each answer is source, line, pattern and path. Git stops at a path it
-    // cannot check; the paths after it are asked again when their turn comes.
-    let fields: Vec<_> = output.stdout.split(|byte| *byte == 0).collect();
-    for (key, [_, _, pattern, path]) in batch.into_iter().zip(fields.as_chunks::<4>().0) {
-        if *path != key.as_bytes() {
-            break;
+    if keys.len() > 1 && key.is_ascii() {
+        let batch: Vec<_> = keys.iter().filter(|key| key.is_ascii()).collect();
+        let mut input = tempfile::tempfile().map_err(failed)?;
+        for key in &batch {
+            write!(input, "{key}\0").map_err(failed)?;
         }
-        let ignored = !pattern.is_empty() && !pattern.starts_with(b"!");
-        answers.insert(key.clone(), ignored);
+        input.rewind().map_err(failed)?;
+        let mut check = check()?;
+        check.args(["--verbose", "--non-matching", "-z", "--stdin"]);
+        let output = run
+            .probe_with_stdin(check, Stdio::from(input))
+            .map_err(failed)?;
+        // Answers from a Git that failed part way are not used.
+        if matches!(output.status.code(), Some(0 | 1)) {
+            // Each answer is source, line, pattern and path.
+            let fields: Vec<_> = output.stdout.split(|byte| *byte == 0).collect();
+            for (key, [_, _, pattern, path]) in batch.into_iter().zip(fields.as_chunks::<4>().0) {
+                if *path != key.as_bytes() {
+                    break;
+                }
+                let ignored = !pattern.is_empty() && !pattern.starts_with(b"!");
+                answers.insert(key.clone(), ignored);
+            }
+            if let Some(ignored) = answers.get(key) {
+                return Ok(*ignored);
+            }
+        }
     }
-    answers.get(key).copied().ok_or_else(unanswered)
+    let mut check = check()?;
+    check.args(["--quiet", "--", key]);
+    match probe(check)?.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Fail::new(
+            1,
+            "git could not check ignore rules for add FILE",
+        )),
+    }
 }
 
 fn preflight_add(

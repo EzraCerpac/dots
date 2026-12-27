@@ -457,8 +457,8 @@ fn ignored(
         let output = run
             .probe_with_stdin(check, Stdio::from(input))
             .map_err(failed)?;
-        // Answers from a Git that failed part way are not used.
-        if matches!(output.status.code(), Some(0 | 1)) {
+        // Answers from a Git that failed or stopped part way are not used.
+        if matches!(output.status.code(), Some(0 | 1)) && output.stdout.ends_with(b"\0") {
             // Each answer is source, line, pattern and path.
             let fields: Vec<_> = output.stdout.split(|byte| *byte == 0).collect();
             for (key, [_, _, pattern, path]) in batch.into_iter().zip(fields.as_chunks::<4>().0) {

@@ -355,7 +355,9 @@ impl<'a> Supervisor<'a> {
         if self.cancelled() {
             Err(interrupted())
         } else if expired {
-            Err(probe_timed_out())
+            Err(probe_timed_out(
+                result.map_or_else(|_| Vec::new(), |output| output.stderr),
+            ))
         } else {
             result
         }
@@ -439,7 +441,7 @@ impl<'a> Supervisor<'a> {
             ));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(probe_timed_out());
+            return Err(probe_timed_out(Vec::new()));
         }
         // Waiting for the kernel's fork/exec handshake must not hold admission.
         // Completion still accounts for this admitted launch until ownership is resolved.
@@ -1240,11 +1242,21 @@ fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "dots run was cancelled")
 }
 
-fn probe_timed_out() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "the probe exceeded its result deadline",
-    )
+#[derive(Debug)]
+pub(crate) struct ProbeTimeout {
+    pub(crate) stderr: Vec<u8>,
+}
+
+impl std::fmt::Display for ProbeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the probe exceeded its result deadline")
+    }
+}
+
+impl std::error::Error for ProbeTimeout {}
+
+fn probe_timed_out(stderr: Vec<u8>) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, ProbeTimeout { stderr })
 }
 
 fn observe(pid: libc::pid_t, stops: bool) -> io::Result<Observed> {

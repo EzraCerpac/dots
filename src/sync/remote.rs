@@ -3,17 +3,18 @@ use std::io;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use crate::{config::RepoSetting, run::Run};
+use crate::{config::RepoSetting, run::Run, supervisor::ProbeTimeout};
 
 use super::git::{Git, checked, invalid, oid, records, split};
 
 const DEV: &str = "refs/heads/dev";
 const MAIN: &str = "refs/heads/main";
 const NETWORK_BUDGET: Duration = Duration::from_secs(60);
-// An atomic fetch keeps nothing when stopped, so a slow one may take longer
-// while it reports progress. The ceiling keeps an unattended sync finite:
-// it still lets 100 MB through at 30 KB/s.
-const FETCH_CEILING: Duration = Duration::from_secs(60 * 60);
+// A fetch that ran out of time while the server was answering gets one more
+// attempt. Git passes on a slow pack in blocks of up to 64 KB, so the idle
+// limit needs about 2 KB/s. The total fits 3 MB at 10 KB/s or 30 MB at 100 KB/s.
+const SLOW_BUDGET: Duration = Duration::from_secs(5 * 60);
+const SLOW_IDLE: Duration = Duration::from_secs(30);
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Origin {
@@ -267,38 +268,74 @@ impl RemoteHeads {
 }
 
 pub(super) fn fetch(git: &Git<'_>, run: &Run<'_>, origin: &Origin) -> io::Result<RemoteHeads> {
-    fetch_within(git, run, origin, NETWORK_BUDGET)
+    fetch_within(git, run, origin, NETWORK_BUDGET, None)
+}
+
+/// Fetch once, then once more with [`SLOW_BUDGET`] if the server was answering
+/// when time ran out. An atomic fetch keeps nothing, so a slow connection
+/// would otherwise start from zero on every sync.
+pub(super) fn fetch_incoming(
+    git: &Git<'_>,
+    run: &Run<'_>,
+    origin: &Origin,
+) -> io::Result<RemoteHeads> {
+    fetch_or_retry(git, run, origin, NETWORK_BUDGET, (SLOW_BUDGET, SLOW_IDLE))
+}
+
+fn fetch_or_retry(
+    git: &Git<'_>,
+    run: &Run<'_>,
+    origin: &Origin,
+    budget: Duration,
+    (slow_budget, idle): (Duration, Duration),
+) -> io::Result<RemoteHeads> {
+    match fetch_within(git, run, origin, budget, None) {
+        // Git puts this prefix, in every language, on what the server says.
+        Err(error)
+            if error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ProbeTimeout>())
+                .is_some_and(|timeout| {
+                    timeout.stderr.windows(8).any(|text| text == b"remote: ")
+                }) =>
+        {
+            fetch_within(git, run, origin, slow_budget, Some(idle))
+        }
+        result => result,
+    }
 }
 
 fn fetch_within(
     git: &Git<'_>,
     run: &Run<'_>,
     origin: &Origin,
-    idle: Duration,
+    budget: Duration,
+    idle: Option<Duration>,
 ) -> io::Result<RemoteHeads> {
     const PREFIX: &str = "refs/remotes/origin/";
     const REFSPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
-    let cmd = PinnedRemote::new(&origin.fetch)?.command(
-        git,
-        &[
-            // Git unpacks a small fetch without reporting received bytes.
-            // Keeping the pack makes --progress cover every size.
-            "-c",
-            "fetch.unpackLimit=1",
-            "fetch",
-            "--progress",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-auto-maintenance",
-            "--no-recurse-submodules",
-            "--atomic",
-            "--prune",
-            "--no-prune-tags",
-            "--refmap=",
-        ],
-        &[REFSPEC],
-    )?;
-    checked(run.probe_detached_while_active(cmd, FETCH_CEILING, idle)?)?;
+    let mut args = vec![
+        "fetch",
+        "--progress",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-maintenance",
+        "--no-recurse-submodules",
+        "--atomic",
+        "--prune",
+        "--no-prune-tags",
+        "--refmap=",
+    ];
+    if idle.is_some() {
+        // Git unpacks a small fetch without reporting received bytes, but
+        // reports them when it keeps the pack.
+        args.splice(0..0, ["-c", "fetch.unpackLimit=1"]);
+    }
+    let cmd = PinnedRemote::new(&origin.fetch)?.command(git, &args, &[REFSPEC])?;
+    checked(match idle {
+        Some(idle) => run.probe_detached_while_active(cmd, budget, idle)?,
+        None => run.probe_detached(cmd, budget)?,
+    })?;
     let mut heads = BTreeMap::new();
     let output = git.get([
         "for-each-ref",
@@ -608,25 +645,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_slow_fetch_outlasts_the_idle_limit_while_bytes_arrive() {
+    /// Fetch 1 MB through a server whose pack goes through `serve`. Return the
+    /// result, how often the server was asked, and how many packs were kept.
+    fn fetch_served(
+        serve: &str,
+        budget: Duration,
+        slow: (Duration, Duration),
+    ) -> (io::Result<()>, usize, usize) {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
         let (world, mut ctx) = git_fixture();
         let root = world.path().canonicalize().unwrap();
-        // One large file is the case that Git would unpack in silence. The hook
-        // trickles its uncompressed pack for longer than the idle limit.
-        let hook = root.join("trickle");
-        fs::write(
-            &hook,
-            "#!/bin/sh\n\"$@\" >\"$0.pack\" || exit\ni=0\nwhile [ $i -lt 14 ]; do\n\
-             dd if=\"$0.pack\" bs=65536 skip=$i count=1 2>/dev/null\nsleep .5\ni=$((i + 1))\ndone\n\
-             dd if=\"$0.pack\" bs=65536 skip=$i 2>/dev/null\n",
-        )
-        .unwrap();
+        let hook = root.join("serve");
+        fs::write(&hook, format!("#!/bin/sh\necho >>\"$0.log\"\n{serve}\n")).unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
-        let config = root.join("trickle.gitconfig");
+        let config = root.join("serve.gitconfig");
         fs::write(
             &config,
             format!(
@@ -656,11 +690,52 @@ mod tests {
         git.get(["remote", "add", "origin", &url]).unwrap();
         let origin = Origin::load(&git, None).unwrap().unwrap();
         let run = Run::begin(&ctx, Sink::Unreported);
-        let idle = Duration::from_secs(5);
-        let start = std::time::Instant::now();
-        let heads = fetch_within(&git, &run, &origin, idle).unwrap();
-        assert!(start.elapsed() > idle);
-        assert_eq!(heads.main(), Some(sent.as_str()));
+        let result = fetch_or_retry(&git, &run, &origin, budget, slow)
+            .map(|heads| assert_eq!(heads.main(), Some(sent.as_str())));
+        let packs = fs::read_dir(receiver.join(".git/objects/pack"))
+            .unwrap()
+            .filter(|entry| {
+                let path = entry.as_ref().unwrap().path();
+                path.extension()
+                    .is_some_and(|extension| extension == "pack")
+            })
+            .count();
+        let asked = fs::read(root.join("serve.log")).unwrap_or_default().len();
+        (result, asked, packs)
+    }
+
+    #[test]
+    fn only_a_fetch_that_ran_out_of_time_while_served_is_retried() {
+        let secs = Duration::from_secs;
+        // One large file is the case that Git would unpack in silence.
+        let trickle = "\"$@\" >\"$0.pack\" || exit\ni=0\nwhile [ $i -lt 14 ]; do\n\
+             dd if=\"$0.pack\" bs=65536 skip=$i count=1 2>/dev/null\nsleep .9\ni=$((i + 1))\ndone\n\
+             dd if=\"$0.pack\" bs=65536 skip=$i 2>/dev/null";
+        let chatter = "while :; do echo busy >&2; sleep .2; done";
+        std::thread::scope(|scope| {
+            let served =
+                |serve, budget, slow| scope.spawn(move || fetch_served(serve, budget, slow));
+            let ordinary = served("exec \"$@\"", secs(60), (secs(60), secs(60)));
+            let slow = served(trickle, secs(10), (secs(60), secs(10)));
+            let silent = served("exec sleep 60", secs(10), (secs(60), secs(60)));
+            let endless = served(chatter, secs(10), (secs(10), secs(60)));
+
+            let (result, asked, packs) = ordinary.join().unwrap();
+            result.unwrap();
+            assert_eq!((asked, packs), (1, 0), "ordinary");
+            let (result, asked, packs) = slow.join().unwrap();
+            result.unwrap();
+            assert_eq!((asked, packs), (2, 1), "slow");
+            for (case, fetch, asks) in [("silent", silent, 1), ("endless", endless, 2)] {
+                let (result, asked, _) = fetch.join().unwrap();
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    io::ErrorKind::TimedOut,
+                    "{case}"
+                );
+                assert_eq!(asked, asks, "{case}");
+            }
+        });
     }
 
     #[test]

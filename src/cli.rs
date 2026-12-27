@@ -649,7 +649,7 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
             Some("fish") => Shell::Fish,
             _ => unreachable!("selected by grammar"),
         };
-        return print(completion::script(shell)?);
+        return print(&completion::script(shell, &argv[0]));
     }
     validate_requests(name, args)?;
 

@@ -2,6 +2,11 @@
 # Load with: source <(dots completions zsh) after compinit.
 # For autoloading, put _dots on fpath before compinit.
 
+# The program behind a mise shim, or empty. The shim starts mise on every Tab, so
+# skip it while PATH still selects the dots it selected when this was loaded.
+typeset -g _dots_direct=@DIRECT@
+typeset -g _dots_launcher=${_dots_direct:+${commands[dots]-}}
+
 _dots() {
     local line value description display
     local -a args values descriptions prefixes prefix_descriptions matching
@@ -12,8 +17,11 @@ _dots() {
         args+=( "$value" )
     done
     args+=( "${(Q)PREFIX}" )
-    local reply
-    reply=$(command dots __complete zsh "${args[@]}" 2>/dev/null) || return 1
+    local reply bin=dots
+    if [[ -x $_dots_direct && ${commands[dots]-} == "$_dots_launcher" ]]; then
+        bin=$_dots_direct
+    fi
+    reply=$(command "$bin" __complete zsh "${args[@]}" 2>/dev/null) || return 1
     case $reply in
         (:files|:dirs|:files=|:dirs=)
             [[ $reply == *= ]] && compset -P 1 '*='

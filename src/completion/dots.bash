@@ -1,4 +1,23 @@
 # Load with: eval "$(dots completions bash)"
+
+# The program behind a mise shim, or empty. The shim starts mise on every Tab, so
+# skip it while PATH still selects the dots it selected when this was loaded.
+_dots_direct=@DIRECT@
+
+# Set the named variable to the dots on PATH, without starting a process.
+_dots_find() {
+    local rest=$PATH: file
+    while [[ -n $rest ]]; do
+        file=${rest%%:*}
+        file=${file:-.}/dots
+        rest=${rest#*:}
+        if [[ -f $file && -x $file ]]; then break; fi
+        file=''
+    done
+    printf -v "$1" %s "$file"
+}
+if [[ -n $_dots_direct ]]; then _dots_find _dots_launcher; fi
+
 _dots_complete() {
     local native_locale=${LC_ALL-}
     local LC_ALL=C
@@ -98,8 +117,13 @@ _dots_complete() {
     if ((replacement == ${#line})); then split=${#word}; fi
 
     COMPREPLY=()
+    local bin=dots launcher
+    if [[ -x $_dots_direct ]]; then
+        _dots_find launcher
+        if [[ $launcher == "$_dots_launcher" ]]; then bin=$_dots_direct; fi
+    fi
     local reply value native_paths=0 file_prefix='' literal_home=0 file_word=$word nospace=0
-    reply=$(command dots __complete bash "${words[@]:1}" "$word" 2>/dev/null) || return
+    reply=$(command "$bin" __complete bash "${words[@]:1}" "$word" 2>/dev/null) || return
     case $reply in
         :files|:dirs|:files=|:dirs=)
             native_paths=1

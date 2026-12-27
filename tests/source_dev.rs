@@ -3886,6 +3886,35 @@ copies_case!(
     }
 );
 
+copies_case!(
+    active new_failure_of_a_shared_apply_is_reported_when_each_retry_succeeds,
+    false,
+    |_f, a, _b, config| {
+        let config = config + &link(".a", "link.txt") + &link(".b", "link.txt");
+        a.source("config.toml", &config);
+        a.sync();
+        let consumer = "\"~/.consumer\" = { content = \"ready\", depends = [\"~/.b\"] }\n";
+        a.source("config.toml", config + consumer);
+        let wrapper = a.state.join("mise-killed");
+        script(
+            &wrapper,
+            &format!(
+                "case \"$*\" in *' dotfiles apply --yes -- ~/.a ~/.b'*) unlink \"$HOME/.a\"; kill -9 $$;; esac\nexec {} \"$@\"",
+                sh(&a.mise),
+            ),
+        );
+        let receipt = dots_zero(
+            a.dots(&["--verbose", "sync"])
+                .env("DOTS_MISE_BIN", &wrapper),
+        );
+        assert_eq!(receipt.matches("mise dotfile apply failed").count(), 1);
+        has(&receipt, "mise dotfile apply failed (signal 9)");
+        assert_eq!(read(&a.home.join(".a")), "linked\n");
+        assert_eq!(read(&a.home.join(".consumer")).trim(), "ready");
+        absent(&a.sync(), "rerun dots sync");
+    }
+);
+
 /// Sync `links` into place, then sync again after adding `earlier`, which this
 /// second sync writes before it reaches the links.
 fn sync_links_after(a: &Machine<'_>, config: &str, links: &str, earlier: &str) -> String {

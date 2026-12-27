@@ -1215,36 +1215,45 @@ impl Copies {
             run.probe(command)
         };
         let apply = ["apply", "--yes"];
-        // Mise ignores a target that it no longer declares when others match,
-        // and does not see a source go missing during the same apply.
-        let shared = targets.len() > 1
-            && mise(apply, &targets).is_ok_and(|output| output.status.success())
-            && mise(["status", "--json"], &targets).is_ok_and(|output| {
-                serde_json::from_slice::<Status>(&output.stdout).is_ok_and(|status| {
-                    targets.iter().all(|(_, target)| {
-                        status.files.iter().any(|row| {
-                            row.target == target.target
-                                && row.effective_source().is_some_and(Path::exists)
+        let mut report =
+            |result| hook_failed(receipt, "mise dotfile apply failed", COPY_ACTION, result);
+        let mut shared = false;
+        let mut failure = None;
+        if targets.len() > 1 {
+            match mise(apply, &targets).map(|output| output.status) {
+                // Mise ignores a target that it no longer declares when others
+                // match, and does not see a source go missing during the apply.
+                Ok(status) if status.success() => {
+                    shared = mise(["status", "--json"], &targets).is_ok_and(|output| {
+                        serde_json::from_slice::<Status>(&output.stdout).is_ok_and(|status| {
+                            targets.iter().all(|(_, target)| {
+                                status.files.iter().any(|row| {
+                                    row.target == target.target
+                                        && row.effective_source().is_some_and(Path::exists)
+                                })
+                            })
                         })
-                    })
-                })
-            });
-        if targets.len() > 1 && run.cancelled() {
+                    });
+                }
+                failed => failure = Some(failed),
+            }
+        }
+        if !shared && targets.len() > 1 && run.cancelled() {
+            failure.map(report);
             return Err(io::ErrorKind::Interrupted.into());
         }
         for job in targets {
             let applied = shared
-                || !hook_failed(
-                    receipt,
-                    "mise dotfile apply failed",
-                    COPY_ACTION,
-                    mise(apply, std::slice::from_ref(&job)).map(|output| output.status),
-                );
+                || !report(mise(apply, std::slice::from_ref(&job)).map(|output| output.status));
             if applied {
                 self.state.known.remove(&job.0);
+            } else {
+                failure = None;
             }
             results.insert(job.0, applied);
         }
+        // Each target is applied now, but mise did fail once.
+        failure.map(report);
         Ok(())
     }
 

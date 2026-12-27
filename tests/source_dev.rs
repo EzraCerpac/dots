@@ -3899,7 +3899,7 @@ copies_case!(
         script(
             &wrapper,
             &format!(
-                "case \"$*\" in *' dotfiles apply --yes -- ~/.a ~/.b'*) unlink \"$HOME/.a\"; kill -9 $$;; esac\nexec {} \"$@\"",
+                "case \"$*\" in *' dotfiles apply --yes -- ~/.a ~/.b'*) kill -9 $$;; esac\nexec {} \"$@\"",
                 sh(&a.mise),
             ),
         );
@@ -3912,6 +3912,39 @@ copies_case!(
         assert_eq!(read(&a.home.join(".a")), "linked\n");
         assert_eq!(read(&a.home.join(".consumer")).trim(), "ready");
         absent(&a.sync(), "rerun dots sync");
+    }
+);
+
+copies_case!(
+    active new_shared_apply_rechecks_changes_before_retry,
+    false,
+    |_f, a, _b, config| {
+        let config = config + &link(".a", "link.txt") + &link(".b", "link.txt");
+        a.source("config.toml", &config);
+        a.sync();
+        let consumer = "\"~/.consumer\" = { content = \"ready\", depends = [\"~/.b\"] }\n";
+        a.source("config.toml", config + consumer);
+        let wrapper = a.state.join("mise-changed");
+        script(
+            &wrapper,
+            &format!(
+                r#"case "$*" in
+                    *' dotfiles apply --yes -- ~/.a ~/.b'*) unlink "$HOME/.b"; echo edited > "$HOME/.b"; exit 1;;
+                    *' dotfiles apply --yes -- ~/.b') touch "$HOME/retried";;
+                esac
+                exec {} "$@""#,
+                sh(&a.mise),
+            ),
+        );
+        let receipt = dots_zero(
+            a.dots(&["--verbose", "sync"])
+                .env("DOTS_MISE_BIN", &wrapper),
+        );
+        has(&receipt, "Kept a changed or unmanaged dotfile");
+        has(&receipt, "dependency was blocked");
+        assert!(!a.home.join("retried").exists());
+        assert_eq!(read(&a.home.join(".b")), "edited\n");
+        assert!(!a.home.join(".consumer").exists());
     }
 );
 

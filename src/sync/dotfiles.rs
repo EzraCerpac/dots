@@ -950,6 +950,19 @@ impl Copies {
         // Links already in place wait here to share one mise process. It runs
         // before anything that may write or that depends on one of them, so
         // that mise still sees every target in its turn.
+        let check = |sync: &Self, path: &Path, target: &Target, receipt: &mut Receipt| {
+            sync.check_native(
+                git,
+                validated,
+                tree,
+                path,
+                target,
+                &filesystem,
+                &observed,
+                &sealed_sources,
+                receipt,
+            )
+        };
         let mut waiting = Vec::new();
         while !jobs.is_empty() {
             if run.cancelled() {
@@ -988,6 +1001,7 @@ impl Copies {
                     git,
                     selectors,
                     reload.as_ref(),
+                    check,
                     &mut waiting,
                     &mut results,
                     receipt,
@@ -1025,17 +1039,7 @@ impl Copies {
                     former_directory_leaf,
                 )
             } else {
-                self.check_native(
-                    git,
-                    validated,
-                    tree,
-                    &path,
-                    target,
-                    &filesystem,
-                    &observed,
-                    &sealed_sources,
-                    receipt,
-                )
+                check(self, &path, target, receipt)
             };
             if !guarded && matches!(changed_now, Ok(true)) {
                 waiting.push((path, target));
@@ -1045,6 +1049,7 @@ impl Copies {
                         git,
                         selectors,
                         reload.as_ref(),
+                        check,
                         &mut waiting,
                         &mut results,
                         receipt,
@@ -1070,6 +1075,7 @@ impl Copies {
             git,
             selectors,
             reload.as_ref(),
+            check,
             &mut waiting,
             &mut results,
             receipt,
@@ -1194,6 +1200,7 @@ impl Copies {
         git: &Git<'_>,
         selectors: &str,
         reload: Option<&ReloadQueue>,
+        check: impl Fn(&Self, &Path, &Target, &mut Receipt) -> io::Result<bool>,
         waiting: &mut Vec<(PathBuf, &Target)>,
         results: &mut BTreeMap<PathBuf, bool>,
         receipt: &mut Receipt,
@@ -1215,8 +1222,9 @@ impl Copies {
             run.probe(command)
         };
         let apply = ["apply", "--yes"];
-        let mut report =
-            |result| hook_failed(receipt, "mise dotfile apply failed", COPY_ACTION, result);
+        let report = |receipt: &mut Receipt, result| {
+            hook_failed(receipt, "mise dotfile apply failed", COPY_ACTION, result)
+        };
         let mut shared = false;
         let mut failure = None;
         if targets.len() > 1 {
@@ -1239,12 +1247,28 @@ impl Copies {
             }
         }
         if !shared && targets.len() > 1 && run.cancelled() {
-            failure.map(report);
+            failure.map(|result| report(receipt, result));
             return Err(io::ErrorKind::Interrupted.into());
         }
+        let retry = !shared && targets.len() > 1;
         for job in targets {
+            // The shared process or an earlier retry may have changed this path.
+            let safe = !retry
+                || check(self, &job.0, job.1, receipt).unwrap_or_else(|_| {
+                    path_issue(
+                        receipt,
+                        "Could not apply dotfile safely",
+                        &job.0,
+                        COPY_ACTION,
+                    );
+                    false
+                });
             let applied = shared
-                || !report(mise(apply, std::slice::from_ref(&job)).map(|output| output.status));
+                || (safe
+                    && !report(
+                        receipt,
+                        mise(apply, std::slice::from_ref(&job)).map(|output| output.status),
+                    ));
             if applied {
                 self.state.known.remove(&job.0);
             } else {
@@ -1253,7 +1277,7 @@ impl Copies {
             results.insert(job.0, applied);
         }
         // Each target is applied now, but mise did fail once.
-        failure.map(report);
+        failure.map(|result| report(receipt, result));
         Ok(())
     }
 

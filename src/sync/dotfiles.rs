@@ -1271,12 +1271,12 @@ impl Copies {
                     ));
             if applied {
                 self.state.known.remove(&job.0);
-            } else {
+            } else if safe {
                 failure = None;
             }
             results.insert(job.0, applied);
         }
-        // Each target is applied now, but mise did fail once.
+        // No retry failed, but the shared process did.
         failure.map(|result| report(receipt, result));
         Ok(())
     }

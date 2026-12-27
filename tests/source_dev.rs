@@ -3941,6 +3941,7 @@ copies_case!(
                 .env("DOTS_MISE_BIN", &wrapper),
         );
         has(&receipt, "Kept a changed or unmanaged dotfile");
+        assert_eq!(receipt.matches("mise dotfile apply failed").count(), 1);
         has(&receipt, "dependency was blocked");
         assert!(!a.home.join("retried").exists());
         assert_eq!(read(&a.home.join(".b")), "edited\n");

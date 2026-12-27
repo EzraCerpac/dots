@@ -601,6 +601,161 @@ fn captured_foreground_interrupt_escalates_against_ignoring_leader() {
     });
 }
 
+/// Cancels a run whose probe has written its marker, and holds the escalation
+/// clock so that only the test moves it.
+fn cancelled_probe<'a>(
+    supervisor: &'a Supervisor<'a>,
+    source: &str,
+    ready: &Path,
+    signal: libc::c_int,
+) -> Running<'a> {
+    let probe = supervisor
+        .spawn(shell(source, &[ready]), Placement::Probe, false)
+        .unwrap();
+    assert!(wait_until(|| ready.exists()), "{source}");
+    let mut state = supervisor.state();
+    state.cancel(Some(signal), None);
+    hold_escalation(&mut state);
+    drop(state);
+    probe
+}
+
+fn hold_escalation(state: &mut State) {
+    state.cancel.as_mut().unwrap().shutdown.start = Instant::now() + Duration::from_secs(600);
+}
+
+fn escalate(supervisor: &Supervisor<'_>, delay: Duration) {
+    let mut state = supervisor.state();
+    state.cancel.as_mut().unwrap().shutdown.start = Instant::now() - delay;
+    state.refresh_signals();
+    if delay < KILL_AFTER {
+        hold_escalation(&mut state);
+    }
+}
+
+#[test]
+fn cancelled_group_that_is_gone_retires_without_escalation() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let supervisor = Supervisor::new(&ctx, Mode::Direct);
+        let ready = fixture.path().join(signal.to_string());
+        let source = ": > \"$1\"; exec sleep 30";
+        let mut probe = cancelled_probe(&supervisor, source, &ready, signal);
+        let mut status = None;
+        assert!(
+            wait_until(|| {
+                status = probe.poll(true, false).unwrap();
+                status.is_some()
+            }),
+            "waited for an escalation with nothing left to stop"
+        );
+        assert_eq!(status.unwrap().signal(), Some(signal));
+        drop(probe);
+        let state = supervisor.state();
+        assert!(state.cancel.as_ref().unwrap().shutdown.escalation == Escalation::Interrupt);
+        assert!(state.children.is_empty());
+        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
+    }
+}
+
+#[test]
+fn cancelled_group_with_a_survivor_gets_the_full_escalation() {
+    const STUBBORN: &str = r#"stubborn() {
+            trap '' INT TERM HUP
+            : > "$1"
+            i=0
+            while [ "$i" -lt 600 ]; do sleep .1; i=$((i+1)); done
+        }
+        "#;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    for (case, source) in [
+        ("leader", r#"stubborn "$1""#),
+        ("descendant", r#"stubborn "$1" & exit 0"#),
+        ("silent", r#"stubborn "$1" >/dev/null 2>&1 & exit 0"#),
+        (
+            "stopped-child",
+            r#"stubborn "$1.marker" >/dev/null 2>&1 &
+                while [ ! -f "$1.marker" ]; do sleep .01; done
+                kill -STOP "$!"; : > "$1"; exit 0"#,
+        ),
+        (
+            "late",
+            r#"trap 'stubborn "$1.new" >/dev/null 2>&1 & exit 0' INT
+                : > "$1"
+                while :; do sleep .1; done"#,
+        ),
+        (
+            "stopped",
+            r#"trap '' INT TERM; : > "$1"; kill -STOP "$$"; exit 0"#,
+        ),
+    ] {
+        let supervisor = Supervisor::new(&ctx, Mode::Direct);
+        let ready = fixture.path().join(case);
+        let source = format!("{STUBBORN}{source}");
+        let mut probe = cancelled_probe(&supervisor, &source, &ready, libc::SIGINT);
+        let group = probe.entry.pid;
+        assert!(
+            wait_until(|| match case {
+                "leader" => true,
+                "stopped" => matches!(observe(group, true), Ok(Observed::Stopped { .. })),
+                _ =>
+                    matches!(observe(group, false), Ok(Observed::Exited))
+                        && (case != "late" || ready.with_extension("new").exists()),
+            }),
+            "{case}"
+        );
+        for delay in [Duration::ZERO, TERM_AFTER] {
+            escalate(&supervisor, delay);
+            // One listing that missed the survivor must not end the wait.
+            probe.membership = Some((Instant::now(), Ok(false)));
+            for _ in 0..10 {
+                assert!(probe.poll(true, false).unwrap().is_none(), "{case}");
+                std::thread::sleep(TICK);
+            }
+            assert!(probe.group_cleanup.is_none(), "{case}");
+            assert!(groups::has_live(group, None).unwrap(), "{case}");
+        }
+        escalate(&supervisor, KILL_AFTER);
+        assert!(
+            wait_until(|| probe.poll(true, false).unwrap().is_some()),
+            "{case}"
+        );
+        assert!(!groups::has_live(group, None).unwrap(), "{case}");
+        drop(probe);
+        let state = supervisor.state();
+        assert!(state.children.is_empty(), "{case}");
+        assert!(state.warnings.is_empty(), "{case}: {:?}", state.warnings);
+    }
+}
+
+#[test]
+fn cancelled_group_waits_while_output_or_membership_is_uncertain() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    let supervisor = Supervisor::new(&ctx, Mode::Direct);
+    let ready = fixture.path().join("ready");
+    let source = ": > \"$1\"; exec sleep 30";
+    let mut probe = cancelled_probe(&supervisor, source, &ready, libc::SIGINT);
+    let pid = probe.entry.pid;
+    assert!(wait_until(|| matches!(
+        observe(pid, false),
+        Ok(Observed::Exited)
+    )));
+    let later = Instant::now() + Duration::from_secs(600);
+    probe.membership = Some((later, Err("unreadable".into())));
+    assert!(probe.poll(true, false).unwrap().is_none());
+    assert!(probe.group_cleanup.is_none());
+    probe.membership = None;
+    assert!(probe.poll(false, false).unwrap().is_none());
+    assert!(probe.group_cleanup.is_none());
+    assert!(wait_until(|| probe.poll(true, false).unwrap().is_some()));
+}
+
 #[test]
 fn cancellation_finishes_report_during_blocked_verbose_boundary() {
     use crate::run::{Outcome, Run, Sink};

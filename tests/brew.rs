@@ -500,6 +500,40 @@ fn new_brew_update_untapped_formula() {
 }
 
 #[test]
+fn new_brew_update_tapped_formula() {
+    let fixture = Fixture::new();
+    let update = ["update-formula", TOKEN, "--install-only"];
+    if skipped(&fixture, &update, TOKEN) {
+        return;
+    }
+    let by_name = "--cellar\nlist --versions --formula widget\n";
+    let by_tap = format!("list --versions --formula {TOKEN}\n");
+
+    // Without a rack there is nothing to ask about by name alone.
+    status(&fixture.run(&update), 0);
+    assert!(
+        fixture
+            .read("calls")
+            .starts_with(&format!("--cellar\n{by_tap}list --formula widget\n"))
+    );
+
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 0);
+    assert_eq!(stdout(&output), format!("Already installed: {TOKEN}\n"));
+    assert_eq!(fixture.read("calls"), by_name);
+
+    // One keg from another tap is enough to need the qualified query and refuse.
+    fixture.formula_versions("fixture/tools", "1 2");
+    fixture.receipt(Path::new("Cellar/widget/1"), "fixture/other", "1");
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 1);
+    assert!(stderr(&output).contains("could not verify the installed tap"));
+    assert_eq!(fixture.read("calls"), format!("{by_name}{by_tap}"));
+}
+
+#[test]
 fn new_brew_hold_formula() {
     let fixture = Fixture::new();
     let hold = ["hold-formula", TOKEN, "2"];

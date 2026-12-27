@@ -301,6 +301,24 @@ impl<'a> Brew<'a> {
                 Ok(Installation::Present(version.map(str::to_owned)))
             }
             Kind::Formula => {
+                let cellar = self.inventory_root("--cellar")?;
+                let from_tap = |rack: &Path, versions: &str| {
+                    versions.split_whitespace().all(|version| {
+                        !version.contains('/')
+                            && !matches!(version, "." | "..")
+                            && receipt_source(&rack.join(version), tap).is_some()
+                    })
+                };
+                // Naming the tap makes `brew list` start Ruby. The name alone reads the
+                // same rack, and the kegs' receipts say whether they came from the tap.
+                let rack = cellar.join(name);
+                if fs::symlink_metadata(&rack).is_ok_and(|metadata| metadata.is_dir())
+                    && let Some((listed, versions)) = self.list_version(kind, name)?
+                    && listed == name
+                    && from_tap(&rack, &versions)
+                {
+                    return Ok(Installation::Present(Some(versions)));
+                }
                 let Some((rack, versions)) = self.list_version(kind, token)? else {
                     return if self.list_installed(kind, name)? {
                         Ok(Installation::Unverified)
@@ -309,14 +327,8 @@ impl<'a> Brew<'a> {
                     };
                 };
                 // A Cellar rack is named by basename, even for a tap-qualified request.
-                let rack = self
-                    .inventory_root("--cellar")?
-                    .join(rack.rsplit('/').next().unwrap());
-                if versions.split_whitespace().all(|version| {
-                    !version.contains('/')
-                        && !matches!(version, "." | "..")
-                        && receipt_source(&rack.join(version), tap).is_some()
-                }) {
+                let rack = cellar.join(rack.rsplit('/').next().unwrap());
+                if from_tap(&rack, &versions) {
                     Ok(Installation::Present(Some(versions)))
                 } else {
                     Ok(Installation::Unverified)

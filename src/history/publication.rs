@@ -1,11 +1,10 @@
 //! The checkpoints a push adds to the destination host branch are the unit of
 //! inspection. Current enrollment cannot account for a path removed from it.
 
-use std::cell::Cell;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::cell::{LazyCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io;
 use std::process::{Command, Output};
 use std::str;
 
@@ -16,8 +15,8 @@ use crate::{Fail, config::RepoSetting};
 const LOCAL: &str = "refs/heads/main";
 const MARKER: &str = ".mise-history/format.toml";
 const MANIFEST: &str = ".mise-history/manifest.json";
-const PAYLOAD_LIMIT: usize = 256 * 1024 * 1024;
-const ORDINARY_DEPTH: usize = 64;
+/// How much content to hold at once. The audit reads a larger blob by itself.
+const READ_AHEAD_LIMIT: usize = 16 * 1024 * 1024;
 const MAGIC: &[u8] = b"mise-encrypted-file-v1\n";
 const REVIEW: &str = "Keep the current store and inspect the checkpoint in a private copy. To publish fresh history, copy your configuration with encrypted tracking, set its history origin and dots_state_repo to an empty private repository, and run dots backup with a separate MISE_STATE_DIR";
 const RECONCILE: &str = "Inspect and reconcile the destination host branch in a separate private clone, then retry backup";
@@ -183,10 +182,10 @@ pub(super) fn http_policy(
 /// Read-only preflight for native sync. The launcher is bound to the native
 /// bare store and applies git_environment. The origin and branch have already
 /// passed backup's checks, and local is the resulting saved checkpoint.
-/// `converse` starts the same local git with its input and output connected.
-pub(super) fn preflight<C: Conversation>(
+/// `feed` runs the same local git with a whole input.
+pub(super) fn preflight(
     run_git: impl Fn(&[&str], GitAccess<'_>) -> Result<Output, Fail>,
-    converse: impl Fn(&[&str]) -> Result<C, Fail>,
+    feed: impl Fn(&[&str], &str) -> io::Result<Output>,
     branch: &str,
     origin: &str,
     local: &str,
@@ -360,7 +359,7 @@ pub(super) fn preflight<C: Conversation>(
         // Native v1 reconciles to a push only if the resulting tree matches
         // the local saved tree. A merge adds the remote parent and that same
         // tree. Neither makes any unchecked local ancestor reachable.
-        audit(&read, &converse, local, known_remote)?;
+        audit(&read, &feed, local, known_remote)?;
     }
     if routes()? != route || remote_tip()? != remote || local_tip()?.as_deref() != Some(local) {
         return Err(refusal(
@@ -394,9 +393,9 @@ fn parse_oid(id: &[u8]) -> Option<&str> {
     .flatten()
 }
 
-fn audit<C: Conversation>(
+fn audit(
     read: &impl Fn(&[&str]) -> Result<Vec<u8>, Fail>,
-    converse: &impl Fn(&[&str]) -> Result<C, Fail>,
+    feed: &impl Fn(&[&str], &str) -> io::Result<Output>,
     local: &str,
     remote: Option<&str>,
 ) -> Result<(), Fail> {
@@ -408,24 +407,8 @@ fn audit<C: Conversation>(
     if commits.is_empty() {
         return Ok(());
     }
-    let stalled = Cell::new(false);
-    let refuse = |diagnostic: String| {
-        if stalled.get() {
-            return refusal(
-                "git stopped answering while dots read the saved history",
-                "Check that any git wrapper on PATH passes on each reply of git cat-file --batch at once, then retry backup",
-            );
-        }
-        refusal(diagnostic, REVIEW)
-    };
-    let mut objects = Objects {
-        read,
-        converse,
-        batch: None,
-        lookups: false,
-        stalled: &stalled,
-    };
-    let mut ancestry: Option<Ancestry> = None;
+    let ahead = ReadAhead::new(feed, &commits);
+    let read = &|args: &[&str]| ahead.answer(args).map_or_else(|| read(args), Ok);
     let mut manifests = HashMap::new();
     let mut saved_manifests = HashMap::new();
     let mut markers = HashSet::new();
@@ -434,13 +417,13 @@ fn audit<C: Conversation>(
         let id = parse_oid(id)
             .ok_or_else(|| refusal("could not enumerate the checkpoints to publish", REVIEW))?;
         let unverified = |path: &str| {
-            refuse(format!(
-                "cannot verify history path {path:?} in checkpoint {id}"
-            ))
+            refusal(
+                format!("cannot verify history path {path:?} in checkpoint {id}"),
+                REVIEW,
+            )
         };
-        let tree = objects
-            .ls_tree(id, None)
-            .ok_or_else(|| unverified("<checkpoint tree>"))?;
+        let tree = read(&["ls-tree", "-rz", "--full-tree", id, "--"])
+            .map_err(|_| unverified("<checkpoint tree>"))?;
         let tree = tree
             .strip_suffix(b"\0")
             .ok_or_else(|| unverified("<checkpoint tree>"))?;
@@ -466,9 +449,7 @@ fn audit<C: Conversation>(
         };
         let marker = metadata(MARKER)?;
         if markers.insert(marker.oid.to_owned()) {
-            let body = objects
-                .blob(marker.oid, 65536)
-                .ok_or_else(|| unverified(MARKER))?;
+            let body = blob(read, marker.oid, 65536).ok_or_else(|| unverified(MARKER))?;
             let format = str::from_utf8(&body)
                 .ok()
                 .and_then(|input| input.parse::<toml_edit::DocumentMut>().ok())
@@ -478,9 +459,9 @@ fn audit<C: Conversation>(
             }
         }
         let manifest = metadata(MANIFEST)?;
-        cache_manifest(&mut objects, &mut manifests, manifest.oid)
-            .ok_or_else(|| unverified(MANIFEST))?;
+        cache_manifest(read, &mut manifests, manifest.oid).ok_or_else(|| unverified(MANIFEST))?;
         saved_manifests.insert(id.to_owned(), manifest.oid.to_owned());
+        let ancestry = LazyCell::new(|| read(&["rev-list", id, "--"]).ok());
         for entry in entries {
             let path = entry.path;
             let (root, _) = path.split_once('/').unwrap_or((path, ""));
@@ -490,22 +471,9 @@ fn audit<C: Conversation>(
             match (root, variant) {
                 _ if matches!(path, MARKER | MANIFEST) => continue,
                 ("config", None) => {
-                    if !ancestry
-                        .as_ref()
-                        .is_some_and(|all| all.positions.contains_key(id))
-                    {
-                        ancestry = objects.ancestry(local, id);
-                    }
-                    let ancestry = ancestry.as_mut().ok_or_else(|| unverified(path))?;
-                    if !config_payload(
-                        &mut objects,
-                        ancestry,
-                        id,
-                        path,
-                        &mut manifests,
-                        &mut saved_manifests,
-                    )
-                    .ok_or_else(|| unverified(path))?
+                    let ancestors = ancestry.as_deref().ok_or_else(|| unverified(path))?;
+                    if !config_payload(read, ancestors, path, &mut manifests, &mut saved_manifests)
+                        .ok_or_else(|| unverified(path))?
                     {
                         continue;
                     }
@@ -518,9 +486,7 @@ fn audit<C: Conversation>(
             if !checked.insert((path.to_owned(), entry.mode.to_owned(), entry.oid.to_owned())) {
                 continue;
             }
-            let data = objects
-                .blob(entry.oid, PAYLOAD_LIMIT)
-                .ok_or_else(|| unverified(path))?;
+            let data = blob(read, entry.oid, 256 * 1024 * 1024).ok_or_else(|| unverified(path))?;
             if entry.mode != "100644" || !encrypted_file(&data, path) {
                 return Err(refusal(
                     format!(
@@ -531,134 +497,33 @@ fn audit<C: Conversation>(
             }
         }
     }
-    objects
-        .finish()
-        .ok_or_else(|| refuse("could not finish reading saved history".to_owned()))?;
     Ok(())
-}
-
-/// Every commit reachable from the tip it was read for.
-pub(super) struct Ancestry {
-    pub(super) commits: Vec<Commit>,
-    positions: HashMap<String, usize>,
-    /// For each config path, the commits it is known to be untracked in,
-    /// through all of their ancestors.
-    untracked: HashMap<String, Vec<bool>>,
-}
-
-pub(super) struct Commit {
-    pub(super) id: String,
-    pub(super) parents: Vec<usize>,
-    date: u64,
-}
-
-impl Ancestry {
-    /// Read `git rev-list --timestamp --parents`.
-    pub(super) fn parse(output: &[u8]) -> Option<Self> {
-        let records: Vec<(u64, Vec<&str>)> = line(output)
-            .split(|&b| b == b'\n')
-            .map(|line| {
-                let (date, ids) = split_byte(line, b' ')?;
-                let ids = ids.split(|&b| b == b' ').map(parse_oid);
-                Some((
-                    str::from_utf8(date).ok()?.parse().ok()?,
-                    ids.collect::<Option<_>>()?,
-                ))
-            })
-            .collect::<Option<_>>()?;
-        let positions: HashMap<_, _> = records
-            .iter()
-            .enumerate()
-            .map(|(at, (_, ids))| (ids[0].to_owned(), at))
-            .collect();
-        let commits = records
-            .iter()
-            .map(|(date, ids)| {
-                Some(Commit {
-                    id: ids[0].to_owned(),
-                    parents: ids[1..]
-                        .iter()
-                        .map(|id| positions.get(*id).copied())
-                        .collect::<Option<_>>()?,
-                    date: *date,
-                })
-            })
-            .collect::<Option<_>>()?;
-        Some(Self {
-            commits,
-            positions,
-            untracked: HashMap::new(),
-        })
-    }
-}
-
-/// Visits ancestors in the order of a plain `git rev-list ID`: the latest
-/// commit date first, and equal dates in the order they were reached.
-#[derive(Default)]
-pub(super) struct Walk {
-    pending: BinaryHeap<(u64, Reverse<usize>, usize)>,
-    reached: HashSet<usize>,
-}
-
-impl Walk {
-    pub(super) fn reach(&mut self, commits: &[Commit], at: usize) {
-        if self.reached.insert(at) {
-            let order = Reverse(self.reached.len());
-            self.pending.push((commits[at].date, order, at));
-        }
-    }
-
-    pub(super) fn next(&mut self) -> Option<usize> {
-        self.pending.pop().map(|(_, _, at)| at)
-    }
 }
 
 // Native puts unscoped configuration and unscoped tracked payloads in the
 // same namespace. Look through every parent, including ancestry excluded
 // from the push range. An earlier tracked leaf makes a reused path ambiguous
 // even when the outgoing manifest no longer declares that stream.
-fn config_payload<R, V, C>(
-    objects: &mut Objects<'_, R, V, C>,
-    ancestry: &mut Ancestry,
-    checkpoint: &str,
+fn config_payload(
+    read: &impl Fn(&[&str]) -> Result<Vec<u8>, Fail>,
+    ancestry: &[u8],
     path: &str,
     manifests: &mut HashMap<String, Manifest>,
     saved: &mut HashMap<String, String>,
-) -> Option<bool>
-where
-    R: Fn(&[&str]) -> Result<Vec<u8>, Fail>,
-    V: Fn(&[&str]) -> Result<C, Fail>,
-    C: Conversation,
-{
-    let untracked = ancestry
-        .untracked
-        .entry(path.to_owned())
-        .or_insert_with(|| vec![false; ancestry.commits.len()]);
-    let commits = &ancestry.commits;
-    let mut walk = Walk::default();
-    walk.reach(commits, *ancestry.positions.get(checkpoint)?);
-    let mut visited = Vec::new();
-    while let Some(at) = walk.next() {
-        // Skipping these leaves the order of all others as it was.
-        if untracked[at] {
-            continue;
-        }
-        let Commit {
-            id: ancestor,
-            parents,
-            ..
-        } = &commits[at];
+) -> Option<bool> {
+    for ancestor in line(ancestry).split(|&b| b == b'\n') {
+        let ancestor = parse_oid(ancestor)?;
         if !saved.contains_key(ancestor) {
-            let output = objects.ls_tree(ancestor, Some(MANIFEST))?;
+            let output = read(&["ls-tree", "-z", "--full-tree", ancestor, "--", MANIFEST]).ok()?;
             let entry = Entry::parse(output.strip_suffix(b"\0")?)?;
             if entry.path != MANIFEST || entry.mode != "100644" {
                 return None;
             }
-            cache_manifest(objects, manifests, entry.oid)?;
-            saved.insert(ancestor.clone(), entry.oid.to_owned());
+            cache_manifest(read, manifests, entry.oid)?;
+            saved.insert(ancestor.to_owned(), entry.oid.to_owned());
         }
         if manifests.get(saved.get(ancestor)?)?.tracks_config(path) {
-            let output = objects.ls_tree(ancestor, Some(path))?;
+            let output = read(&["ls-tree", "-z", "--full-tree", ancestor, "--", path]).ok()?;
             if !output.is_empty() {
                 let entry = Entry::parse(output.strip_suffix(b"\0")?)?;
                 if entry.path != path {
@@ -667,29 +532,17 @@ where
                 return Some(true);
             }
         }
-        visited.push(at);
-        for &parent in parents {
-            walk.reach(commits, parent);
-        }
-    }
-    for at in visited {
-        untracked[at] = true;
     }
     Some(false)
 }
 
-fn cache_manifest<R, V, C>(
-    objects: &mut Objects<'_, R, V, C>,
+fn cache_manifest(
+    read: &impl Fn(&[&str]) -> Result<Vec<u8>, Fail>,
     manifests: &mut HashMap<String, Manifest>,
     oid: &str,
-) -> Option<()>
-where
-    R: Fn(&[&str]) -> Result<Vec<u8>, Fail>,
-    V: Fn(&[&str]) -> Result<C, Fail>,
-    C: Conversation,
-{
+) -> Option<()> {
     if !manifests.contains_key(oid) {
-        let body = objects.blob(oid, 4 * 1024 * 1024)?;
+        let body = blob(read, oid, 4 * 1024 * 1024)?;
         let decoded: Manifest = serde_json::from_slice(&body).ok()?;
         if decoded.format != 1
             || decoded.enrollment.iter().any(|entry| {
@@ -704,247 +557,219 @@ where
     Some(())
 }
 
-/// A running command that answers each request before it gets the next.
-pub(super) trait Conversation: Read + Write {
-    /// Close the input and report whether the command then ended cleanly,
-    /// without further output.
-    fn finish(self) -> io::Result<bool>;
+fn blob(
+    read: &impl Fn(&[&str]) -> Result<Vec<u8>, Fail>,
+    oid: &str,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    if read(&["cat-file", "-t", oid]).ok()? != b"blob\n" {
+        return None;
+    }
+    let size = read(&["cat-file", "-s", oid]).ok()?;
+    let size: usize = str::from_utf8(line(&size)).ok()?.parse().ok()?;
+    if size > limit {
+        return None;
+    }
+    let data = read(&["cat-file", "blob", oid]).ok()?;
+    (data.len() == size).then_some(data)
 }
 
-/// Reads saved objects through one `git cat-file --batch`, which is never left
-/// open while another Git command runs.
-///
-/// The batch lists only plainly ordinary trees. For anything else, Git's own
-/// `ls-tree` decides what a checkpoint holds, or refuses it.
-struct Objects<'a, R, V, C> {
-    read: &'a R,
-    converse: &'a V,
-    batch: Option<BufReader<C>>,
-    /// Whether Git has accepted a path lookup in this environment.
-    lookups: bool,
-    /// Set once the batch has missed a deadline.
-    stalled: &'a Cell<bool>,
+/// Output that the audit's own commands would give, read ahead for all of the
+/// checkpoints at once. Each Git process gets its whole input at the start.
+/// Whatever Git does not answer plainly is left out, and the audit then runs
+/// the command itself.
+struct ReadAhead<'a, F> {
+    feed: &'a F,
+    trees: HashMap<String, Vec<u8>>,
+    blobs: RefCell<Blobs>,
 }
 
-impl<R, V, C> Objects<'_, R, V, C>
-where
-    R: Fn(&[&str]) -> Result<Vec<u8>, Fail>,
-    V: Fn(&[&str]) -> Result<C, Fail>,
-    C: Conversation,
-{
-    /// End the batch. Output past the last reply, some of it perhaps already
-    /// buffered, or an abnormal exit makes all it said doubtful.
-    fn finish(&mut self) -> Option<()> {
-        self.batch
-            .take()
-            .is_none_or(|batch| {
-                batch.buffer().is_empty() && self.reply(batch.into_inner().finish()) == Some(true)
-            })
-            .then_some(())
-    }
+#[derive(Default)]
+struct Blobs {
+    /// The ID and size of each blob, in the order the audit reaches them.
+    listed: Vec<(String, usize)>,
+    positions: HashMap<String, usize>,
+    /// The next few contents.
+    loaded: HashMap<String, Vec<u8>>,
+}
 
-    fn reply<T>(&self, result: io::Result<T>) -> Option<T> {
-        result
-            .inspect_err(|error| {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    self.stalled.set(true);
-                }
-            })
-            .ok()
-    }
-
-    fn git(&mut self, args: &[&str]) -> Option<Vec<u8>> {
-        self.finish()?;
-        (self.read)(args).ok()
-    }
-
-    /// One walk from `local` serves every checkpoint, unless the store lacks
-    /// a commit that this one does not reach.
-    fn ancestry(&mut self, local: &str, checkpoint: &str) -> Option<Ancestry> {
-        self.finish()?;
-        [local, checkpoint].iter().find_map(|tip| {
-            let args = ["rev-list", "--timestamp", "--parents", tip, "--"];
-            Ancestry::parse(&(self.read)(&args).ok()?)
-        })
-    }
-
-    /// Ask for one object, and return its ID, type and size, or None if there
-    /// is none. Its content follows. After an error the batch is out of step,
-    /// so the caller must refuse.
-    fn request(&mut self, name: &str) -> io::Result<Option<(String, String, usize)>> {
-        let unexpected = || io::Error::other("unexpected reply from git cat-file");
-        if self.batch.is_none() {
-            let batch = (self.converse)(&["cat-file", "--batch"]).map_err(io::Error::other)?;
-            self.batch = Some(BufReader::new(batch));
-        }
-        let batch = self.batch.as_mut().unwrap();
-        batch.get_mut().write_all(format!("{name}\n").as_bytes())?;
-        let mut header = Vec::new();
-        batch.take(256).read_until(b'\n', &mut header)?;
-        let header = header
-            .strip_suffix(b"\n")
-            .and_then(|header| str::from_utf8(header).ok())
-            .ok_or_else(unexpected)?;
-        if header.strip_suffix(" missing") == Some(name) {
-            return Ok(None);
-        }
-        let mut fields = header.split(' ');
-        let mut parse = || {
-            let oid = parse_oid(fields.next()?.as_bytes())?.to_owned();
-            let kind = fields.next()?.to_owned();
-            let size = fields.next()?.parse().ok()?;
-            fields.next().is_none().then_some((oid, kind, size))
+impl<'a, F: Fn(&[&str], &str) -> io::Result<Output>> ReadAhead<'a, F> {
+    fn new(feed: &'a F, commits: &[u8]) -> Self {
+        let mut ahead = Self {
+            feed,
+            trees: HashMap::new(),
+            blobs: RefCell::default(),
         };
-        parse().ok_or_else(unexpected).map(Some)
-    }
-
-    /// Read the content that follows a header, and keep up to `limit` bytes.
-    fn content(&mut self, size: usize, limit: usize) -> io::Result<Option<Vec<u8>>> {
-        let batch = self.batch.as_mut().unwrap();
-        let mut content = batch.by_ref().take(size as u64);
-        let mut data = None;
-        let count = if size <= limit {
-            let data = data.insert(Vec::with_capacity(size));
-            content.read_to_end(data)? as u64
-        } else {
-            io::copy(&mut content, &mut io::sink())?
-        };
-        let mut end = [0];
-        batch.read_exact(&mut end)?;
-        if count != size as u64 || end != *b"\n" {
-            return Err(io::Error::other("truncated reply from git cat-file"));
+        if let Some(oids) = ahead.list_trees(commits)
+            && let Some(blobs) = ahead.list_blobs(&oids)
+        {
+            ahead.blobs = RefCell::new(blobs);
         }
-        Ok(data)
+        ahead
     }
 
-    /// Check the type and size before buffering any content.
-    fn blob(&mut self, oid: &str, limit: usize) -> Option<Vec<u8>> {
-        let reply = self.request(oid);
-        let (found, kind, size) = self.reply(reply)??;
-        if found != oid || kind != "blob" || size > limit {
-            return None;
-        }
-        let content = self.content(size, limit);
-        self.reply(content)?
-    }
-
-    fn tree(&mut self, name: &str) -> io::Result<Option<(String, Vec<u8>)>> {
-        let Some((oid, kind, size)) = self.request(name)? else {
-            return Ok(None);
+    fn answer(&self, args: &[&str]) -> Option<Vec<u8>> {
+        let size = |oid: &str| {
+            let blobs = self.blobs.borrow();
+            Some(blobs.listed[*blobs.positions.get(oid)?].1)
         };
-        // Read past an unusable reply, so that the batch can still finish.
-        let limit = if kind == "tree" { PAYLOAD_LIMIT } else { 0 };
-        let data = self.content(size, limit)?;
-        Ok(data.filter(|_| kind == "tree").map(|data| (oid, data)))
-    }
-
-    /// The output of `git ls-tree -rz --full-tree COMMIT --`, or without `-r`
-    /// for `only` one path.
-    fn ls_tree(&mut self, commit: &str, only: Option<&str>) -> Option<Vec<u8>> {
-        // Git may normalize a path argument that is not ASCII. The first
-        // lookup goes to Git because its environment can forbid them all.
-        if only.is_none_or(|path| self.lookups && path.is_ascii()) {
-            let output = self.list(commit, only.map(str::as_bytes));
-            if let Some(output) = self.reply(output)? {
-                return Some(output);
-            }
-        }
-        let Some(path) = only else {
-            return self.git(&["ls-tree", "-rz", "--full-tree", commit, "--"]);
-        };
-        let output = self.git(&["ls-tree", "-z", "--full-tree", commit, "--", path])?;
-        self.lookups = true;
-        Some(output)
-    }
-
-    /// `ls_tree` from the batch, or None if any tree on the way is unusual.
-    fn list(&mut self, commit: &str, only: Option<&[u8]>) -> io::Result<Option<Vec<u8>>> {
-        // Peeling makes Git verify the hashes of the commit and its tree.
-        let Some((oid, root)) = self.tree(&format!("{commit}^{{tree}}"))? else {
-            return Ok(None);
-        };
-        let mut output = Vec::new();
-        let mut path = Vec::new();
-        let mut open = vec![OpenTree::new(root, 0)];
-        while let Some(tree) = open.last_mut() {
-            path.truncate(tree.path);
-            if tree.read == tree.data.len() {
-                open.pop();
-                continue;
-            }
-            let Some((mode, kind, name, id)) = tree.next(oid.len() / 2) else {
-                return Ok(None);
-            };
-            path.extend_from_slice(name);
-            let below = only.is_none_or(|only| {
-                only.strip_prefix(&path[..])
-                    .is_some_and(|rest| rest.starts_with(b"/"))
-            });
-            if kind == "tree" && below {
-                // Git enforces core.maxTreeDepth on any deeper tree. A limit
-                // configured below this one is not noticed.
-                if open.len() > ORDINARY_DEPTH {
-                    return Ok(None);
-                }
-                path.push(b'/');
-                match self.tree(&id)? {
-                    Some((found, data)) if found == id => {
-                        open.push(OpenTree::new(data, path.len()));
+        match args {
+            ["ls-tree", "-rz", "--full-tree", id, "--"] => self.trees.get(*id).cloned(),
+            ["cat-file", "-t", oid] => size(oid).map(|_| b"blob\n".to_vec()),
+            ["cat-file", "-s", oid] => size(oid).map(|size| format!("{size}\n").into_bytes()),
+            ["cat-file", "blob", oid] => {
+                let blobs = &mut *self.blobs.borrow_mut();
+                if !blobs.loaded.contains_key(*oid) {
+                    let from = *blobs.positions.get(*oid)?;
+                    if blobs.listed[from].1 > READ_AHEAD_LIMIT {
+                        return None;
                     }
-                    _ => return Ok(None),
+                    match self.load(&blobs.listed[from..]) {
+                        Some(loaded) => blobs.loaded = loaded,
+                        None => *blobs = Blobs::default(),
+                    }
                 }
-            } else if only.is_none_or(|only| only == path) {
-                output.extend_from_slice(format!("{mode} {kind} {id}\t").as_bytes());
-                output.extend_from_slice(&path);
-                output.push(0);
+                blobs.loaded.remove(*oid)
             }
-        }
-        Ok(Some(output))
-    }
-}
-
-struct OpenTree {
-    data: Vec<u8>,
-    read: usize,
-    /// The length of this tree's own path, with its slash.
-    path: usize,
-    /// The last entry's sort key.
-    last: Vec<u8>,
-}
-
-impl OpenTree {
-    fn new(data: Vec<u8>, path: usize) -> Self {
-        Self {
-            data,
-            read: 0,
-            path,
-            last: Vec::new(),
+            _ => None,
         }
     }
 
-    /// The next entry, in the form and order that Git itself writes. None
-    /// leaves any other spelling to Git: its lookups depend on the order.
-    fn next(&mut self, oid_size: usize) -> Option<(&'static str, &'static str, &[u8], String)> {
-        let (mode, rest) = split_byte(&self.data[self.read..], b' ')?;
-        let (name, rest) = split_byte(rest, 0)?;
-        let (oid, rest) = rest.split_at_checked(oid_size)?;
-        let (mode, kind) = match mode {
-            b"100644" => ("100644", "blob"),
-            b"100755" => ("100755", "blob"),
-            b"120000" => ("120000", "blob"),
-            b"40000" => ("040000", "tree"),
-            b"160000" => ("160000", "commit"),
-            _ => return None,
-        };
-        let mut key = name.to_vec();
-        key.push(if kind == "tree" { b'/' } else { 0 });
-        if name.is_empty() || name.contains(&b'/') || key <= self.last {
+    fn run(&self, args: &[&str], input: &str) -> Option<Vec<u8>> {
+        let output = (self.feed)(args, input).ok()?;
+        output.status.success().then_some(output.stdout)
+    }
+
+    /// Read the full listing of each checkpoint, and return the objects in them.
+    /// Git lists a whole tree as its difference from the empty one, without
+    /// looking at parents. Naming the trees through the commits makes it check
+    /// both.
+    fn list_trees(&mut self, commits: &[u8]) -> Option<Vec<String>> {
+        let ids: Vec<&str> = line(commits)
+            .split(|&b| b == b'\n')
+            .map(parse_oid)
+            .collect::<Option<_>>()?;
+        let input: String = ids.iter().map(|id| format!("{id}^{{tree}}\n")).collect();
+        let format = "--batch-check=%(objectname) %(objecttype)";
+        let output = self.run(&["cat-file", format], &input)?;
+        let roots: Vec<&str> = line(&output)
+            .split(|&b| b == b'\n')
+            .map(|root| parse_oid(root.strip_suffix(b" tree")?))
+            .collect::<Option<_>>()?;
+        if roots.len() != ids.len() {
             return None;
         }
-        self.last = key;
-        self.read = self.data.len() - rest.len();
-        let oid = oid.iter().map(|byte| format!("{byte:02x}")).collect();
-        Some((mode, kind, name, oid))
+        let empty = if ids[0].len() == 40 {
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        } else {
+            "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+        };
+        let pairs: Vec<String> = roots
+            .iter()
+            .map(|root| format!("{empty} {root}\n"))
+            .collect();
+        // A listing has no record count. Require one last, empty comparison
+        // so a short read at a record boundary cannot hide the final paths.
+        let end = format!("{empty} {empty}\n");
+        let mut input = pairs.concat();
+        input.push_str(&end);
+        let output = self.run(
+            &[
+                "diff-tree",
+                "--stdin",
+                "-r",
+                "-z",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "--no-relative",
+                "--ignore-submodules=none",
+            ],
+            &input,
+        )?;
+        let mut rest = &output[..];
+        let mut trees = HashMap::new();
+        let mut oids = Vec::new();
+        let mut seen = HashSet::new();
+        for (id, pair) in ids.iter().zip(&pairs) {
+            rest = rest.strip_prefix(pair.as_bytes())?;
+            let mut listing = Vec::new();
+            while let Some(record) = rest.strip_prefix(b":000000 ") {
+                let (header, after) = split_byte(record, 0)?;
+                let (path, after) = split_byte(after, 0)?;
+                let fields: Vec<&str> = str::from_utf8(header).ok()?.split(' ').collect();
+                let [mode, old, oid, "A"] = fields[..] else {
+                    return None;
+                };
+                if old.len() != empty.len()
+                    || !old.bytes().all(|b| b == b'0')
+                    || oid.len() != empty.len()
+                    || parse_oid(oid.as_bytes()).is_none()
+                {
+                    return None;
+                }
+                let kind = if mode == "160000" { "commit" } else { "blob" };
+                listing.extend_from_slice(format!("{mode} {kind} {oid}\t").as_bytes());
+                listing.extend_from_slice(path);
+                listing.push(0);
+                if seen.insert(oid) {
+                    oids.push(oid.to_owned());
+                }
+                rest = after;
+            }
+            trees.insert((*id).to_owned(), listing);
+        }
+        if rest != end.as_bytes() {
+            return None;
+        }
+        self.trees = trees;
+        Some(oids)
+    }
+
+    fn list_blobs(&self, oids: &[String]) -> Option<Blobs> {
+        let format = "--batch-check=%(objectname) %(objecttype) %(objectsize)";
+        let output = self.run(&["cat-file", format], &(oids.join("\n") + "\n"))?;
+        let mut blobs = Blobs::default();
+        let mut lines = line(&output).split(|&b| b == b'\n');
+        for oid in oids {
+            let line = str::from_utf8(lines.next()?).ok()?;
+            let (found, object) = line.split_once(' ')?;
+            if found != oid {
+                return None;
+            }
+            // Missing objects and other types are left out.
+            if let Some(size) = object.strip_prefix("blob ") {
+                blobs.positions.insert(oid.clone(), blobs.listed.len());
+                blobs.listed.push((oid.clone(), size.parse().ok()?));
+            }
+        }
+        lines.next().is_none().then_some(blobs)
+    }
+
+    /// The contents of the first few of these blobs.
+    fn load(&self, blobs: &[(String, usize)]) -> Option<HashMap<String, Vec<u8>>> {
+        let mut remaining = READ_AHEAD_LIMIT;
+        let blobs: Vec<_> = blobs
+            .iter()
+            .take_while(|(_, size)| {
+                if *size > remaining {
+                    return false;
+                }
+                remaining -= *size;
+                true
+            })
+            .collect();
+        let input: String = blobs.iter().map(|(oid, _)| format!("{oid}\n")).collect();
+        let output = self.run(&["cat-file", "--batch"], &input)?;
+        let mut rest = &output[..];
+        let mut loaded = HashMap::new();
+        for (oid, size) in blobs {
+            rest = rest.strip_prefix(format!("{oid} blob {size}\n").as_bytes())?;
+            let (data, after) = rest.split_at_checked(*size)?;
+            rest = after.strip_prefix(b"\n")?;
+            loaded.insert(oid.clone(), data.to_vec());
+        }
+        rest.is_empty().then_some(loaded)
     }
 }
 

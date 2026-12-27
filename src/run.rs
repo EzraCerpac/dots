@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use crate::report::{self, Command, Report, Stage};
 pub use crate::report::{Change, Issue, Outcome, StageId};
-use crate::supervisor::{Conversation, Mode, Supervisor};
+use crate::supervisor::{Mode, Supervisor};
 use crate::ui::transcript::{write_report, write_stage_end, write_stage_start};
 use crate::{Ctx, Fail};
 
@@ -194,11 +194,6 @@ impl<'a> Run<'a> {
     /// Capture a probe's output in memory with an explicit input channel.
     pub fn probe_with_stdin(&self, cmd: ChildCommand, input: Stdio) -> io::Result<Output> {
         self.supervisor.probe(cmd, input, false)
-    }
-
-    /// Run a probe that answers requests as they are written to it.
-    pub(crate) fn converse(&self, cmd: ChildCommand) -> io::Result<Conversation<'_>> {
-        self.supervisor.converse(cmd)
     }
 
     /// Capture a noninteractive command in an owned session with a result deadline.

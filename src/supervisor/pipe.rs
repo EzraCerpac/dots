@@ -68,7 +68,7 @@ fn write_output(fd: RawFd, tty: bool, bytes: &[u8]) -> io::Result<usize> {
 }
 
 /// None means the call should be retried once the descriptor is ready.
-pub(super) fn io_result(result: io::Result<usize>) -> io::Result<Option<usize>> {
+fn io_result(result: io::Result<usize>) -> io::Result<Option<usize>> {
     match result {
         Err(error)
             if matches!(

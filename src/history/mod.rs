@@ -9,6 +9,7 @@ mod tracked;
 mod watcher;
 
 use std::ffi::OsString;
+use std::io::{self, Seek as _, Write as _};
 use std::path::Path;
 
 use crate::config::{RepoSetting, Vars, selection};
@@ -126,11 +127,13 @@ fn publish(native: &Native<'_, '_>) -> Result<(), Fail> {
     } else {
         publication::preflight(
             probe,
-            |args| {
-                native
-                    .run
-                    .converse(git(args, publication::GitAccess::Local)?)
-                    .map_err(|_| blocked(diagnostic))
+            |args, input| {
+                let mut file = tempfile::tempfile()?;
+                file.write_all(input.as_bytes())?;
+                file.rewind()?;
+                let git = git(args, publication::GitAccess::Local)
+                    .map_err(|_| io::Error::other(diagnostic))?;
+                native.run.probe_with_stdin(git, file.into())
             },
             &branch,
             &origin,
@@ -173,12 +176,6 @@ fn publish(native: &Native<'_, '_>) -> Result<(), Fail> {
         return Err(pending());
     }
     Ok(())
-}
-
-impl publication::Conversation for crate::supervisor::Conversation<'_> {
-    fn finish(self) -> std::io::Result<bool> {
-        self.finish()
-    }
 }
 
 fn remote_checkpoint(

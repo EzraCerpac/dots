@@ -2378,9 +2378,9 @@ fn new_restore_starts_no_more_git_processes_for_more_files() {
         let calls = fs::read_to_string(calls).unwrap();
         calls.lines().filter(|parent| *parent == dots).count()
     };
-    let one = git_processes(1);
-    assert!(one > 0);
-    assert_eq!(git_processes(4), one);
+    let two = git_processes(2);
+    assert!(two > 0);
+    assert_eq!(git_processes(5), two);
 }
 
 #[test]

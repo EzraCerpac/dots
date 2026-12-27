@@ -432,7 +432,7 @@ fn materialize_raw(
     Ok(())
 }
 
-fn batch_len(sizes: &[usize]) -> usize {
+pub(crate) fn batch_len(sizes: &[usize]) -> usize {
     let mut bytes = 0usize;
     for (index, &size) in sizes.iter().enumerate() {
         if bytes.saturating_add(size) > 8 * 1024 * 1024 {
@@ -443,7 +443,7 @@ fn batch_len(sizes: &[usize]) -> usize {
     sizes.len()
 }
 
-fn blob_header(data: &mut &[u8], id: &str) -> io::Result<usize> {
+pub(crate) fn blob_header(data: &mut &[u8], id: &str) -> io::Result<usize> {
     let (header, rest) = split(data, b'\n')?;
     let (actual, fields) = split(header, b' ')?;
     let (kind, size) = split(fields, b' ')?;

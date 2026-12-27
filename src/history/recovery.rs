@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::Fail;
 use crate::config::{RepoSetting, Vars, selection};
-use crate::sync::validation::next_blob;
+use crate::sync::validation::{batch_len, blob_header, next_blob};
 
 use super::checkpoint::{LEGACY_RESTORE, MARKER, STAGING, legacy_marker};
 use super::keys::{self, LocalSettings};
@@ -1996,23 +1996,42 @@ fn check_envelopes(
         return Ok(());
     }
     let unread = || blocked("could not inspect the encrypted checkpoint envelope");
-    let mut ids = tempfile::tempfile().map_err(|_| unread())?;
-    for (oid, _) in envelopes {
-        writeln!(ids, "{oid}").map_err(|_| unread())?;
+    let cat = |option: &str, envelopes: &[(&str, &str)]| {
+        let mut ids = tempfile::tempfile().map_err(|_| unread())?;
+        for (oid, _) in envelopes {
+            writeln!(ids, "{oid}").map_err(|_| unread())?;
+        }
+        ids.rewind().map_err(|_| unread())?;
+        let mut cmd = local_git(native, store)?;
+        cmd.args(["cat-file", option]);
+        let output = native.probe_with_stdin(cmd, ids.into(), &unread().diagnostic)?;
+        if !output.status.success() {
+            return Err(unread());
+        }
+        Ok(output.stdout)
+    };
+    // Sizes only bound how much is read at once, so one envelope needs none.
+    let mut sizes = vec![0];
+    if envelopes.len() > 1 {
+        let checks = cat("--batch-check", envelopes)?;
+        let mut headers = checks.as_slice();
+        sizes = envelopes
+            .iter()
+            .map(|(oid, _)| blob_header(&mut headers, oid).map_err(|_| unread()))
+            .collect::<Result<_, _>>()?;
     }
-    ids.rewind().map_err(|_| unread())?;
-    let mut cmd = local_git(native, store)?;
-    cmd.args(["cat-file", "--batch"]);
-    let output = native.probe_with_stdin(cmd, ids.into(), &unread().diagnostic)?;
-    if !output.status.success() {
-        return Err(unread());
-    }
-    let mut blobs = output.stdout.as_slice();
-    for (oid, path) in envelopes {
-        // A missing object is reported in its record, not in the exit status.
-        let blob = next_blob(&mut blobs, oid).map_err(|_| unread())?;
-        if !regular_envelope(blob, path) {
-            return Err(unsafe_tree());
+    let mut start = 0;
+    while start < envelopes.len() {
+        let batch = &envelopes[start..start + batch_len(&sizes[start..])];
+        start += batch.len();
+        let output = cat("--batch", batch)?;
+        let mut blobs = output.as_slice();
+        for (oid, path) in batch {
+            // A missing object is reported in its record, not in the exit status.
+            let blob = next_blob(&mut blobs, oid).map_err(|_| unread())?;
+            if !regular_envelope(blob, path) {
+                return Err(unsafe_tree());
+            }
         }
     }
     Ok(())

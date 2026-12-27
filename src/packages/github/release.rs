@@ -23,10 +23,13 @@ const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 const GITHUB_API: &str = "https://api.github.com";
 const MAX_REDIRECTS: u32 = 10;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bytes per second that a download must average after its first minute.
+const MIN_DOWNLOAD_RATE: u64 = 32 * 1024;
 
 pub(super) struct Client {
     agent: Agent,
     token: Option<String>,
+    timeout: Duration,
 }
 
 #[derive(Deserialize)]
@@ -61,7 +64,11 @@ impl Client {
             .user_agent("dots")
             .build()
             .into();
-        Self { agent, token }
+        Self {
+            agent,
+            token,
+            timeout: REQUEST_TIMEOUT,
+        }
     }
 
     pub fn latest(&self, repo: &str, run: &Run<'_>) -> Result<(String, Release), Fail> {
@@ -109,7 +116,7 @@ impl Client {
         let started = Instant::now();
         for _ in 0..=MAX_REDIRECTS {
             check_cancellation(run)?;
-            let remaining = REQUEST_TIMEOUT.saturating_sub(started.elapsed());
+            let remaining = self.timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 break;
             }
@@ -167,6 +174,14 @@ impl Client {
             .request(&url, "application/octet-stream")
             .config()
             .max_redirects(MAX_REDIRECTS)
+            // A large asset can take longer than the timeout while data keeps
+            // arriving. The total limit only stops one that barely progresses.
+            .timeout_resolve(Some(self.timeout))
+            .timeout_connect(Some(self.timeout))
+            .timeout_per_read(Some(self.timeout))
+            .timeout_global(Some(
+                self.timeout + Duration::from_secs(asset.size / MIN_DOWNLOAD_RATE),
+            ))
             .build();
         let response = cancellable(run, move || request.call())?.map_err(|err| match err {
             Error::StatusCode(status) => failure(format!(
@@ -650,7 +665,11 @@ mod tests {
                     })
                     .build()
                     .into();
-                let client = Client { agent, token: None };
+                let client = Client {
+                    agent,
+                    token: None,
+                    timeout: REQUEST_TIMEOUT,
+                };
                 let run = Run::begin(&ctx, Sink::Unreported);
                 let lookup = client.latest("owner/tool", &run).err().unwrap();
                 assert_eq!(lookup.status, 130, "{}", lookup.diagnostic);
@@ -667,6 +686,66 @@ mod tests {
         let output = bounded_fixture(fixture.path(), FLAG, TEST);
         assert!(output.status.success(), "{output:?}");
         assert_eq!(fixture.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_can_outlast_the_timeout_while_data_arrives_but_not_stall() {
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        const CHUNK: usize = 64 * 1024;
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let agent = Agent::config_builder()
+            .middleware(
+                move |mut request: Request<SendBody>, next: MiddlewareNext<'_>| {
+                    *request.uri_mut() = format!("http://{address}/").parse().unwrap();
+                    next.handle(request)
+                },
+            )
+            .proxy(None)
+            .build()
+            .into();
+        let client = Client {
+            agent,
+            token: None,
+            timeout: TIMEOUT,
+        };
+        let mut release = release(&["tool.zip"]);
+        let asset = &mut release.assets[0];
+        asset.size = 6 * CHUNK as u64;
+        asset.browser_download_url =
+            "https://github.com/owner/tool/releases/download/v1/tool.zip".to_owned();
+
+        // The first response takes 3 seconds; the second stops after one chunk.
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for chunks in [6, 1] {
+                let (mut stream, _) = server.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    6 * CHUNK
+                )
+                .unwrap();
+                for _ in 0..chunks {
+                    std::thread::sleep(TIMEOUT / 4);
+                    stream.write_all(&[7; CHUNK]).unwrap();
+                }
+                open.push(stream);
+            }
+            std::thread::park();
+        });
+
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = fixture_context(fixture.path(), false);
+        let run = Run::begin(&ctx, Sink::Unreported);
+        let started = Instant::now();
+        let file = client.download("owner/tool", &release.assets[0], &run);
+        assert!(started.elapsed() > TIMEOUT);
+        assert_eq!(file.unwrap().metadata().unwrap().len(), 6 * CHUNK as u64);
+        let stalled = client.download("owner/tool", &release.assets[0], &run);
+        assert_eq!(stalled.unwrap_err().status, 1);
     }
 
     #[test]

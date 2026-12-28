@@ -210,7 +210,7 @@ end
 rerun = YAML.load_file(".github/workflows/rerun-unassigned.yml")
 raise "rerun has unexpected permissions" unless rerun.fetch("permissions") == { "actions" => "write", "contents" => "read" }
 rerun_job = rerun.fetch("jobs").fetch("rerun")
-raise "rerun must stop after two retries" unless rerun_job.fetch("if").end_with?("conclusion == 'failure' && github.event.workflow_run.run_attempt < 3")
+raise "rerun must stop after three retries" unless rerun_job.fetch("if").end_with?("conclusion == 'failure' && github.event.workflow_run.run_attempt < 4")
 raise "rerun must not check out code" if rerun_job.fetch("steps").any? { |entry| entry.key?("uses") }
 Dir.mktmpdir do |dir|
   File.write(File.join(dir, "gh"), <<~'SH')

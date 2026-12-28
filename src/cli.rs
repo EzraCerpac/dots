@@ -152,10 +152,13 @@ pub fn tree() -> Command {
             .override_usage("dots completions bash|zsh|fish")
             .arg(Arg::new("SHELL").required(true).value_parser(["bash", "zsh", "fish"]))
             .after_help(concat!(
-                "Add one line to your shell's startup file:\n",
-                "  fish  ~/.config/fish/config.fish    dots completions fish | source\n",
-                "  zsh   ~/.zshrc, after compinit      source <(dots completions zsh)\n",
-                "  bash  ~/.bashrc                     eval \"$(dots completions bash)\"\n",
+                "Add one line for your shell:\n",
+                "  fish, in ~/.config/fish/completions/dots.fish:\n",
+                "    command dots completions fish 2>/dev/null | source\n",
+                "  zsh, in ~/.zshrc after compinit:\n",
+                "    _dots_load() { source <(command dots completions zsh) && _dots \"$@\" } 2>/dev/null; compdef _dots_load dots\n",
+                "  bash, in ~/.bashrc:\n",
+                "    eval \"$(MISE_OFFLINE=1 command dots completions bash)\"\n",
                 "Homebrew installs the scripts in its standard completion locations."
             )))
         .subcommand(sub("reports", "List saved reports")
@@ -649,7 +652,7 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
             Some("fish") => Shell::Fish,
             _ => unreachable!("selected by grammar"),
         };
-        return print(completion::script(shell)?);
+        return print(&completion::script(shell, &argv[0]));
     }
     validate_requests(name, args)?;
 

@@ -11,7 +11,7 @@ use std::process::{Child, Output};
 use std::time::{Duration, Instant};
 
 use nix::libc;
-use support::{FixtureCommand, World};
+use support::{FixtureCommand, World, stage_executable};
 
 const SHELLS: &[&str] = &["bash", "zsh", "fish"];
 
@@ -610,6 +610,121 @@ fn unchanged_completion_native_shells() {
     assert!(!world.cwd().join("mise-called").exists());
     assert!(!world.home.join(".agents/skills/dots").exists());
     assert!(!world.state.join("dots/skills/dots").exists());
+}
+
+#[test]
+fn new_completion_skips_a_mise_shim_only_while_path_selects_it() {
+    let world = CompletionWorld::new();
+    // Every character here needs care in at least one shell's quoting.
+    let base = world.cwd().join("it's a \"q\" $HOME \\ \\' `x` é\nnew");
+    let installs = base.join("mise/installs/github-ezra-cerpac-dots");
+    let shim = base.join("shims/dots");
+    fs::create_dir_all(installs.join("1.0")).unwrap();
+    stage_executable(world.world.dots().get_program(), &installs.join("1.0/dots")).unwrap();
+    symlink("1.0", installs.join("latest")).unwrap();
+    let logged = |path: &Path, binary: &str| {
+        fixture(
+            path,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LOG\"\n{binary}\n"),
+            0o700,
+        );
+    };
+    logged(
+        &shim,
+        r#"[ ! -x "$INSTALLS/latest/dots" ] || exec "$INSTALLS/latest/dots" "$@"
+exec "$DOTS_TEST_BINARY" "$@""#,
+    );
+    logged(
+        &world.cwd().join("later-bin/dots"),
+        r#"exec "$DOTS_TEST_BINARY" "$@""#,
+    );
+    let log = world.cwd().join("shim-calls");
+    let path = std::env::join_paths(
+        std::iter::once(shim.parent().unwrap().to_owned())
+            .chain(std::env::split_paths(&world.path)),
+    )
+    .unwrap();
+    // One Tab each: as loaded, with the version pruned, with it back, and
+    // after another dots comes first on PATH.
+    let steps = r#"
+tab
+mv "$INSTALLS/latest" "$INSTALLS/gone"; tab
+mv "$INSTALLS/gone" "$INSTALLS/latest"; tab
+"#;
+    let help = world
+        .world
+        .dots()
+        .args(["completions", "--help"])
+        .output()
+        .unwrap();
+    assert_success(&help);
+    let help = String::from_utf8(help.stdout).unwrap();
+    for (shell, flags, setup, change_path) in [
+        (
+            "bash",
+            &["--noprofile", "--norc"][..],
+            r#"dots() { echo wrapper; }
+            @LOADER@
+            tab() { COMP_LINE='dots unins' COMP_POINT=10; _dots_complete dots unins dots; echo "${COMPREPLY[@]}"; }"#,
+            r#"PATH="$PWD/later-bin:$PATH"; tab"#,
+        ),
+        (
+            "zsh",
+            &["-f"],
+            r#"dots() { echo wrapper; }
+            compadd() { print -r -- $values; }
+            compdef() { handler=$1; }
+            @LOADER@
+            tab() { words=(dots unins) CURRENT=2 PREFIX=unins SUFFIX=; "$handler"; }"#,
+            r#"PATH="$PWD/later-bin:$PATH"; tab"#,
+        ),
+        (
+            "fish",
+            &["--no-config"],
+            r#"function dots; echo wrapper; end
+            @LOADER@
+            function tab; complete -C 'dots unins' | string replace -r '\t.*' ''; end"#,
+            r#"set -gx PATH "$PWD/later-bin" $PATH; tab"#,
+        ),
+    ] {
+        let loader = help
+            .lines()
+            .find(|line| line.contains(&format!("command dots completions {shell}")))
+            .unwrap()
+            .trim();
+        assert!(include_str!("../docs/contract.md").contains(&loader.replace('|', r"\|")));
+        let setup = setup.replace("@LOADER@", loader);
+        let run = |root: &Path| {
+            let _ = fs::remove_file(&log);
+            let mut command = world.shell(shell);
+            world.static_mise_trap(&mut command);
+            let output = command
+                .env("PATH", &path)
+                .env("DOTS_ROOT", root)
+                .env("MISE_CONFIG_DIR", &world.root)
+                .env("INSTALLS", &installs)
+                .env("LOG", &log)
+                .env("DOTS_TEST_BINARY", world.world.dots().get_program())
+                .args(flags)
+                .args(["-c", &format!("{setup}\n{steps}\n{change_path}")])
+                .output()
+                .unwrap();
+            assert_success(&output);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "uninstall\n".repeat(4),
+                "{shell}: {output:?}"
+            );
+            let calls = fs::read_to_string(&log).unwrap();
+            let queries = calls.lines().filter(|call| *call == "__complete").count();
+            assert_eq!(calls.lines().count(), queries + 1, "{shell}: {calls}");
+            queries
+        };
+        assert_eq!(run(&world.root), 2, "{shell}");
+        // DOTS_ROOT may come from mise's environment, which only the shim has.
+        assert_eq!(run(world.cwd()), 4, "{shell}");
+    }
+    assert!(!world.cwd().join("mise-called").exists());
 }
 
 fn home_spelling(shells: &[&str]) {

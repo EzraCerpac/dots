@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -247,6 +247,64 @@ impl<'a> Git<'a> {
         Ok(tree)
     }
 
+    /// Pick the paths whose checkout is exactly their blob at `revision`.
+    ///
+    /// Git changes the bytes only through the attributes and settings below.
+    /// Every value that is not known to be harmless counts as a conversion.
+    pub fn unconverted(
+        &self,
+        revision: &str,
+        mut paths: BTreeSet<PathBuf>,
+    ) -> io::Result<BTreeSet<PathBuf>> {
+        let settings = self.output([
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(core\.(autocrlf|eol)$|filter\.)",
+        ])?;
+        let harmless = match settings.status.code() {
+            Some(1) if settings.stdout.is_empty() => true,
+            _ => records(&checked(settings)?).all(harmless_setting),
+        };
+        if !harmless || paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut input = tempfile::tempfile()?;
+        input.write_all(&nul_terminated(&paths))?;
+        input.rewind()?;
+        // With --all, Git omits a missing attribute. Asked for by name, it
+        // reads the same as one with the value "unspecified".
+        let attributes = checked(self.output_with_stdin(
+            [
+                &format!("--attr-source={revision}"),
+                "check-attr",
+                "--all",
+                "-z",
+                "--stdin",
+            ],
+            input.into(),
+        )?)?;
+        let mut rest = attributes.as_slice();
+        let mut converted = BTreeSet::new();
+        while !rest.is_empty() {
+            let (path, after) = split(rest, 0)?;
+            let (name, after) = split(after, 0)?;
+            let (value, after) = split(after, 0)?;
+            rest = after;
+            let path = Path::new(OsStr::from_bytes(path));
+            if !paths.contains(path) {
+                return Err(invalid("unexpected Git attribute path"));
+            }
+            if matches!(name, b"filter" | b"ident" | b"working-tree-encoding")
+                || (name == b"eol" && value != b"lf")
+            {
+                converted.insert(path);
+            }
+        }
+        paths.retain(|path| !converted.contains(path.as_path()));
+        Ok(paths)
+    }
+
     pub fn ensure_dense_index(&self) -> io::Result<()> {
         let sparse = self.output(["config", "--type=bool", "--get", "core.sparseCheckout"])?;
         match (sparse.status.code(), sparse.stdout.as_slice()) {
@@ -329,6 +387,27 @@ pub(super) fn oid(raw: &[u8]) -> io::Result<String> {
         Ok(String::from_utf8_lossy(raw).into_owned())
     } else {
         Err(invalid("invalid object ID"))
+    }
+}
+
+fn nul_terminated(paths: &BTreeSet<PathBuf>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for path in paths {
+        bytes.extend_from_slice(path.as_os_str().as_bytes());
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// A malformed filter setting makes Git refuse even files without a filter.
+fn harmless_setting(row: &[u8]) -> bool {
+    let Ok((key, value)) = split(row, b'\n') else {
+        return false;
+    };
+    match key {
+        b"core.autocrlf" => matches!(value, b"false" | b"input"),
+        b"core.eol" => matches!(value, b"lf" | b"native"),
+        _ => !key.ends_with(b".required") || matches!(value, b"true" | b"false"),
     }
 }
 
@@ -421,6 +500,7 @@ mod tests {
     use super::*;
     use crate::config::Root;
     use crate::run::Sink;
+    use crate::sync::guard::Image;
     use crate::sync::remote::{self, Origin, PushError};
     use crate::sync::tests::{fixture_commit, git_fixture};
     use crate::{Env, Flags};
@@ -429,6 +509,122 @@ mod tests {
     use std::fs::{self, File, OpenOptions};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unconverted_files_are_checked_out_as_their_raw_blobs() {
+        let (_world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        for driver in ["up", "set", "unset", "unspecified"] {
+            git.get(["config", &format!("filter.{driver}.smudge"), "tr a-z A-Z"])
+                .unwrap();
+        }
+        let attributes = "[attr]loud filter=up\n[attr]wide working-tree-encoding=UTF-16LE\n\
+            filter-named filter=up\nfilter-unspecified filter=unspecified\nfilter-set filter\n\
+            filter-unset -filter\nfilter-empty filter=\nfilter-macro loud\nfilter-none filter=absent\n\
+            ident-set ident\nident-unset -ident\nwide-named working-tree-encoding=UTF-16BE\n\
+            wide-macro wide\nwide-set working-tree-encoding\nwide-utf8 working-tree-encoding=UTF-8\n\
+            eol-crlf eol=crlf\neol-text text eol=crlf\neol-other eol=other\n\
+            raw-cleared filter=up ident eol=crlf\nraw-cleared !filter !ident !eol\n\
+            raw-lf text=auto eol=lf\nraw-auto text=auto\nraw-text text\nraw-binary binary\n\
+            raw-crlf crlf\nraw-input crlf=input\nraw-legacy-auto crlf=auto\nraw-merge merge=union diff=x\n";
+        let mut names: Vec<Vec<u8>> = attributes
+            .lines()
+            .filter(|line| !line.starts_with("[attr]"))
+            .map(|line| line.split(' ').next().unwrap().into())
+            .collect();
+        names.extend(
+            [
+                b"raw-plain".as_slice(),
+                b" raw space",
+                b"\traw tab",
+                b"raw\nline",
+                b"raw\xffbytes",
+                b"\"raw\"",
+                b"-raw",
+                b"nested/filter",
+            ]
+            .map(Vec::from),
+        );
+        let blob = |bytes: &[u8]| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(bytes).unwrap();
+            file.rewind().unwrap();
+            let output = git.output_with_stdin(["hash-object", "-w", "--stdin"], file.into());
+            oid(checked(output.unwrap()).unwrap().trim_ascii()).unwrap()
+        };
+        // Use the index, because APFS refuses some of these names.
+        let mut rows = Vec::new();
+        let mut row = |path: &[u8], bytes: &[u8]| {
+            let entry = Entry {
+                mode: "100755".into(),
+                oid: blob(bytes),
+            };
+            index_row(
+                &mut rows,
+                Path::new(OsStr::from_bytes(path)),
+                Some(&entry),
+                40,
+            );
+        };
+        row(b".gitattributes", attributes.as_bytes());
+        row(b"nested/.gitattributes", b"* filter=up\n");
+        for name in &names {
+            row(name, b"$Id$\nplain text\n");
+        }
+        git.update_index(&rows).unwrap();
+        let revision = fixture_commit(&git, "odd attributes");
+        let tree = git.tree(&revision).unwrap();
+        let pick = || {
+            git.unconverted(&revision, tree.keys().cloned().collect())
+                .unwrap()
+        };
+        let expected: BTreeSet<PathBuf> = tree
+            .keys()
+            .filter(|path| {
+                let name = path.as_os_str().as_bytes();
+                name.windows(3).any(|part| part == b"raw")
+                    || matches!(name, b".gitattributes" | b"config.toml")
+            })
+            .cloned()
+            .collect();
+
+        for setting in [
+            None,
+            Some(("core.autocrlf", "input")),
+            Some(("core.autocrlf", "false")),
+            Some(("core.eol", "native")),
+            Some(("core.eol", "lf")),
+        ] {
+            if let Some((key, value)) = setting {
+                git.get(["config", key, value]).unwrap();
+            }
+            assert_eq!(pick(), expected, "{setting:?}");
+            for path in &expected {
+                let entry = Some(&tree[path]);
+                assert!(
+                    Image::checkout(&git, &revision, path, entry).unwrap()
+                        == Image::from_git(&git, entry).unwrap(),
+                    "{setting:?} {path:?}"
+                );
+            }
+        }
+        for (key, value) in [
+            ("core.autocrlf", "true"),
+            ("core.autocrlf", "yes"),
+            ("core.eol", "crlf"),
+            ("core.eol", "CRLF"),
+            ("filter.other.required", "nonsense"),
+        ] {
+            git.get(["config", key, value]).unwrap();
+            assert!(pick().is_empty(), "{key}={value}");
+            git.get(["config", "--unset", key]).unwrap();
+        }
+        assert!(!pick().is_empty());
+        let config = git.root().join(".git/config");
+        let mut file = OpenOptions::new().append(true).open(config).unwrap();
+        file.write_all(b"[filter \"other\"]\n\tsmudge\n").unwrap();
+        assert!(pick().is_empty(), "a filter command without a value");
+    }
 
     const MODE: &str = "DOTS_TEST_SYNC_NETWORK_MODE";
     const FIFO: &str = "DOTS_TEST_SYNC_HOOK_FIFO";

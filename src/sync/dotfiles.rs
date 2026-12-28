@@ -238,14 +238,25 @@ impl KnownCopy {
         mode: Option<u32>,
         native: Option<&str>,
     ) -> bool {
+        self.matches_digest(observed, mode, native)
+            .unwrap_or_else(|| same_copy(observed, base, mode))
+    }
+
+    /// `None` when no recorded digest decides, so only the source can.
+    fn matches_digest(
+        &self,
+        observed: &Image,
+        mode: Option<u32>,
+        native: Option<&str>,
+    ) -> Option<bool> {
         if let Some(native) = native {
             if !matches_native_copy(observed, native, mode) {
-                return false;
+                return Some(false);
             }
             // Legacy guarded records do not say when mise last deployed.
             // An extant but undated native record may only corroborate them.
             if self.accepts_native_baseline() {
-                return true;
+                return Some(true);
             }
         }
         if let (
@@ -256,10 +267,12 @@ impl KnownCopy {
             },
         ) = (self.deployed, observed)
         {
-            <[u8; 32]>::from(Sha256::digest(bytes)) == digest
-                && mode.is_none_or(|mode| mode == *actual)
+            Some(
+                <[u8; 32]>::from(Sha256::digest(bytes)) == digest
+                    && mode.is_none_or(|mode| mode == *actual),
+            )
         } else {
-            same_copy(observed, base, mode)
+            None
         }
     }
 }
@@ -272,6 +285,8 @@ pub(super) struct Copies {
     adopted_directory_leaves: BTreeMap<PathBuf, PathBuf>,
     written: BTreeSet<PathBuf>,
     deployments: BTreeMap<PathBuf, NativeDeployment>,
+    /// Sources Git checks out unchanged, by the revision that says so.
+    unconverted: BTreeMap<String, BTreeSet<PathBuf>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -422,6 +437,39 @@ impl Copies {
             })
     }
 
+    /// Read the common version of a source that Git converts. A broken filter
+    /// must stop the sync here even when a recorded digest could decide.
+    fn converted_source(
+        &mut self,
+        git: &Git<'_>,
+        revision: &str,
+        tree: &Tree,
+        target: &Path,
+    ) -> io::Result<Option<Image>> {
+        let Some(known) = self.state.known.get(target) else {
+            return Ok(None);
+        };
+        if known.entry.is_none() {
+            return Ok(None);
+        }
+        let at = known.revision.as_deref().unwrap_or(revision);
+        if !self.unconverted.contains_key(at) {
+            let recorded = self.state.known.values();
+            let sources = recorded
+                .filter(|known| known.entry.is_some())
+                .map(|known| &known.source)
+                .chain(tree.keys())
+                .cloned()
+                .collect();
+            let unconverted = git.unconverted(at, sources)?;
+            self.unconverted.insert(at.to_owned(), unconverted);
+        }
+        if self.unconverted[at].contains(&known.source) {
+            return Ok(None);
+        }
+        known.source_image(git, revision).map(Some)
+    }
+
     fn pending_capture(&self, target: &Path) -> bool {
         self.state
             .captured
@@ -556,7 +604,7 @@ impl Copies {
                 if run.cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                let common = record.source_image(git, revision)?;
+                let converted = self.converted_source(git, revision, base, &path)?;
                 let (deployed, inode) = match filesystem.read_observed(fs_relative(&path)?) {
                     Ok((image @ Image::Regular { .. }, Some(inode))) => (image, inode),
                     Ok((Image::Absent, _)) => continue,
@@ -605,9 +653,17 @@ impl Copies {
                     known.mode = Some(mode);
                     known.native_epoch = Some(NativeEpoch::Present(native.epoch));
                 }
-                if record.matches(&deployed, &common, expected_mode, native_digest)
-                    || live == deployed
-                {
+                let matches = record.matches_digest(&deployed, expected_mode, native_digest);
+                if live == deployed || matches == Some(true) {
+                    continue;
+                }
+                // Filters can answer differently each time. Both comparisons
+                // below need the same common version, so read it only once.
+                let common = match converted {
+                    Some(common) => common,
+                    None => record.source_image(git, revision)?,
+                };
+                if matches.is_none() && same_copy(&deployed, &common, expected_mode) {
                     continue;
                 }
                 if matches!(&deployed, Image::Regular { mode, .. } if
@@ -1419,10 +1475,11 @@ impl Copies {
                 clean = false;
                 continue;
             }
+            if run.cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let converted = self.converted_source(git, validated.revision(), tree, &path)?;
             let known = self.state.known.get(&path);
-            let baseline = known
-                .map(|known| known.source_image(git, validated.revision()))
-                .transpose()?;
             if let (
                 Image::Regular {
                     mode: expected_mode,
@@ -1468,9 +1525,9 @@ impl Copies {
                 let still_observed = observed
                     .get(&path)
                     .map_or(current == Image::Absent, |before| *before == current);
-                let manageable = match (&current, known, &baseline) {
-                    (Image::Absent, _, _) => true,
-                    (_, Some(known), Some(base)) => {
+                let manageable = match (&current, known) {
+                    (Image::Absent, _) => true,
+                    (_, Some(known)) => {
                         let next = next_baseline
                             .as_ref()
                             .filter(|next| path == destination && next.source == known.source);
@@ -1493,9 +1550,18 @@ impl Copies {
                             known.mode
                         };
                         (native.is_none() || known.deployed.is_some() || mode.is_some())
-                            && known.matches(&current, base, mode, native)
+                            && match known.matches_digest(&current, mode, native) {
+                                Some(matches) => matches,
+                                None => {
+                                    let base = match converted {
+                                        Some(base) => base,
+                                        None => known.source_image(git, validated.revision())?,
+                                    };
+                                    same_copy(&current, &base, mode)
+                                }
+                            }
                     }
-                    (Image::Regular { .. }, None, _) => {
+                    (Image::Regular { .. }, None) => {
                         (target.mode == "copy"
                             && path != destination
                             && self
@@ -1681,6 +1747,7 @@ pub(super) enum CaptureFailure {
 #[cfg(test)]
 thread_local! {
     pub(super) static CAPTURE_FAILURE: std::cell::Cell<Option<CaptureFailure>> = const { std::cell::Cell::new(None) };
+    pub(super) static AFTER_WRITE: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
     static FAIL_STAGING_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1737,7 +1804,12 @@ fn install(
             },
         );
     }
-    complete_write(git_dir, &plan, receipt, false)
+    let written = complete_write(git_dir, &plan, receipt, false);
+    #[cfg(test)]
+    if let Some(after) = AFTER_WRITE.take() {
+        after();
+    }
+    written
 }
 
 fn prepare_write(

@@ -153,7 +153,10 @@ pub(super) fn validate(
 ) -> io::Result<Validated> {
     let preview = private_dir(scratch.dir.path(), "validate-")?;
     let root = preview.path().canonicalize()?;
-    let mut documents = materialize(scratch, revision, tree, &root)?;
+    let unconverted = scratch
+        .git
+        .unconverted(revision, tree.keys().cloned().collect())?;
+    let mut documents = materialize(scratch, revision, tree, &root, &unconverted)?;
     let local = local_files(scratch.live.root())?;
     let mut ignored = vec![
         PathBuf::from("config.local.toml"),
@@ -251,7 +254,7 @@ pub(super) fn validate(
         scratch.live.root(),
         selection.active_environments(),
     )?;
-    materialize_sources(scratch, revision, tree, &root, &apply)?;
+    materialize_sources(scratch, revision, tree, &root, &apply, &unconverted)?;
     probe(run, &root, MiseProbe::DotfilePreview, true)?;
     let private = Dir::open(&root)?;
     let mut configs = BTreeMap::new();
@@ -332,35 +335,44 @@ fn materialize(
     revision: &str,
     tree: &Tree,
     root: &Path,
+    unconverted: &BTreeSet<PathBuf>,
 ) -> io::Result<BTreeMap<PathBuf, DocumentMut>> {
+    let files: Vec<_> = tree.iter().take_while(|(path, _)| !local(path)).collect();
+    // Cap even an all-empty batch.
+    for raw in files.chunks(1024) {
+        materialize_raw(scratch, raw, root)?;
+    }
+    let preview = Dir::open(root)?;
     let mut documents = BTreeMap::new();
-    let mut files = tree.iter().peekable();
-    while let Some((path, entry)) = files.next() {
-        if local(path) {
-            return Err(invalid("configuration tracks a machine-local file"));
+    for &(path, entry) in files.iter().filter(|(path, _)| checkout_config(path)) {
+        if !unconverted.contains(path) {
+            replace_raw(scratch, revision, path, entry, root)?;
         }
-        if !checkout_config(path) {
-            // Keep filtered checkouts in tree order and cap even an all-empty batch.
-            let mut raw = vec![(path, entry)];
-            while raw.len() < 1024
-                && let Some(file) = files.next_if(|(p, _)| !local(p) && !checkout_config(p))
-            {
-                raw.push(file);
-            }
-            materialize_raw(scratch, &raw, root)?;
-            continue;
-        }
-        let destination = scratch_destination(root, path)?;
-        let image = Image::checkout(&scratch.git, revision, path, Some(entry))?;
-        write_preview(&destination, &image)?;
         if is_mise_config(path) {
-            let Image::Regular { bytes, .. } = image else {
+            let Image::Regular { bytes, .. } = preview.read_path(path)? else {
                 return Err(invalid("configuration file is not a regular file"));
             };
             documents.insert(path.clone(), parse_at(path, &bytes)?);
         }
     }
+    if files.len() < tree.len() {
+        return Err(invalid("configuration tracks a machine-local file"));
+    }
     Ok(documents)
+}
+
+/// Put the checked-out form of a file in place of its raw blob.
+fn replace_raw(
+    scratch: &Scratch<'_>,
+    revision: &str,
+    path: &Path,
+    entry: &Entry,
+    root: &Path,
+) -> io::Result<()> {
+    let destination = scratch_destination(root, path)?;
+    let image = Image::checkout(&scratch.git, revision, path, Some(entry))?;
+    fs::remove_file(&destination)?;
+    write_scratch(&destination, &image)
 }
 
 fn write_preview(destination: &Path, image: &Image) -> io::Result<()> {
@@ -500,6 +512,7 @@ fn materialize_sources(
     tree: &Tree,
     root: &Path,
     apply: &ApplyPlan,
+    unconverted: &BTreeSet<PathBuf>,
 ) -> io::Result<()> {
     let sources: BTreeSet<_> = apply
         .sources()
@@ -511,13 +524,11 @@ fn materialize_sources(
         if checkout_config(path)
             || !matches!(entry.mode.as_str(), "100644" | "100755")
             || !path.ancestors().any(|parent| sources.contains(parent))
+            || unconverted.contains(path)
         {
             continue;
         }
-        let destination = scratch_destination(root, path)?;
-        let image = Image::checkout(&scratch.git, revision, path, Some(entry))?;
-        fs::remove_file(&destination)?;
-        write_scratch(&destination, &image)?;
+        replace_raw(scratch, revision, path, entry, root)?;
     }
     Ok(())
 }
@@ -1028,7 +1039,9 @@ mod tests {
         let tree = git.tree(&rev)?;
         let preview = private_dir(scratch.dir.path(), "preview-")?;
         let dest = preview.path();
-        materialize(&scratch, &rev, &tree, dest)?;
+        let unconverted = git.unconverted(&rev, tree.keys().cloned().collect())?;
+        assert!(!unconverted.contains(Path::new("conf.d/settings.toml")));
+        materialize(&scratch, &rev, &tree, dest, &unconverted)?;
         for (path, mode) in [("binary\nfile", 0o644), ("executable", 0o755)] {
             assert_eq!(fs::read(dest.join(path))?, bytes);
             assert_eq!(
@@ -1055,9 +1068,13 @@ mod tests {
                 oid,
             };
             let mut tree = Tree::from([("missing".into(), entry.clone())]);
-            assert!(materialize(&scratch, &rev, &tree, scratch.dir.path()).is_err());
+            assert!(
+                materialize(&scratch, &rev, &tree, scratch.dir.path(), &BTreeSet::new()).is_err()
+            );
             tree.insert("second".into(), entry);
-            assert!(materialize(&scratch, &rev, &tree, scratch.dir.path()).is_err());
+            assert!(
+                materialize(&scratch, &rev, &tree, scratch.dir.path(), &BTreeSet::new()).is_err()
+            );
             assert!(!scratch.dir.path().join("missing").exists());
         }
         Ok(())

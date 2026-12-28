@@ -1728,6 +1728,37 @@ fn new_format_marker_over_its_size_limit_refuses() {
 }
 
 #[test]
+fn new_read_ahead_never_requests_oversized_metadata_contents() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let clean = history.save();
+    let index = history.world.base().join("metadata-index");
+    for (name, limit) in [("format.toml", 65536), ("manifest.json", 4 * 1024 * 1024)] {
+        let path = format!(".mise-history/{name}");
+        let oid = store_blob(&history, &vec![b'x'; limit + 1]);
+        let git = || {
+            let mut cmd = history.git(&history.store);
+            cmd.env("GIT_INDEX_FILE", &index);
+            cmd
+        };
+        ok(git().args(["read-tree", &clean]));
+        ok(git().args(["update-index", "--cacheinfo", "100644", &oid, &path]));
+        let tree = text(ok(git().arg("write-tree")));
+        let tip = commit_tree(&history, &tree, &[&clean]);
+        ok(git().args(["update-ref", "refs/heads/main", &tip]));
+        let refusal = history
+            .preflight_fed(|args, input| {
+                if args == ["cat-file", "--batch"] {
+                    assert!(!input.lines().any(|id| id == oid), "{name}");
+                }
+                Ok(history.feed(args, input))
+            })
+            .unwrap_err();
+        assert!(refusal.diagnostic.contains(&path), "{refusal}");
+    }
+}
+
+#[test]
 fn new_sha256_history_is_audited_through_every_tree() {
     let mut history = History::new();
     history.configure(Some(true), true);
@@ -2008,6 +2039,34 @@ fn new_plaintext_is_found_in_every_shape_of_history() {
     }
     let link = raw_checkpoint(&history, &clean, &[("160000", "home", &clean)]);
     refused("submodule", &link, "home", &link);
+}
+
+#[test]
+fn new_read_ahead_repeated_tree_reply_cannot_hide_plaintext() {
+    let history = History::new();
+    history.configure(Some(true), true);
+    let clean = history.save();
+    let blob = store_blob(&history, PAYLOAD.as_bytes());
+    let plain = raw_checkpoint(&history, &clean, &[("100644", "home", &blob)]);
+    let tree = history.tip(&history.store, &format!("{clean}^{{tree}}"));
+    let tip = commit_tree(&history, &tree, &[&plain]);
+    ok(history
+        .git(&history.store)
+        .args(["update-ref", "refs/heads/main", &tip]));
+    let refusal = history
+        .preflight_fed(|args, input| {
+            let mut output = history.feed(args, input);
+            if input.contains("^{tree}") {
+                let lines: Vec<_> = output.stdout.split_inclusive(|&b| b == b'\n').collect();
+                assert_eq!(lines.len(), 2);
+                output.stdout = lines[1].repeat(2);
+            }
+            Ok(output)
+        })
+        .unwrap_err();
+    assert!(refusal.diagnostic.contains(&format!(
+        "plaintext or invalid encrypted payload at \"home\" in checkpoint {plain}"
+    )));
 }
 
 #[test]

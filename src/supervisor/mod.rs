@@ -857,7 +857,18 @@ impl Running<'_> {
         let idle = self.last_output.max(exited_at).elapsed();
         if let Some(shutdown) = self.shutdown(&state) {
             if self.entry.target < 0 && shutdown.escalation != Escalation::Kill {
-                return Ok(None);
+                if !drained || !matches!(self.group_members(), Ok(false)) {
+                    return Ok(None);
+                }
+                if self.group_cleanup.is_none() {
+                    // A member can fork and exit while it is being listed, so list again.
+                    self.membership = None;
+                    if !matches!(self.group_members(), Ok(false)) {
+                        return Ok(None);
+                    }
+                    // Kill what both listings missed; retirement then lists once more.
+                    self.begin_group_retirement(&mut state);
+                }
             }
             if !drained && shutdown.start.elapsed() < KILL_AFTER + DRAIN_AFTER_KILL {
                 return Ok(None);

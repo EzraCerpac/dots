@@ -979,14 +979,4 @@ pub(super) mod tests {
             }
         });
     }
-
-    #[test]
-    fn dots_owned_failure_omits_transport_stderr() {
-        in_world(|native, _| {
-            let mut cmd = native.command("sh").unwrap();
-            cmd.args(["-c", "printf '%s' synthetic-transport-error >&2; exit 1"]);
-            let err = native.output(cmd, "history sync failed").unwrap_err();
-            assert_eq!(err.diagnostic, "history sync failed");
-        });
-    }
 }

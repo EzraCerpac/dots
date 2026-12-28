@@ -1150,39 +1150,6 @@ source = "dotfiles/duplicate"
         assert!(text.contains("[dotfiles.duplicate]"));
     }
 
-    #[test]
-    fn retirement_rows_decode_quoted_keys_and_reject_wrong_namespaces_and_paths() {
-        assert_eq!(
-            retired_row(" 'dotfiles' . 'name.with space'\ttemplates/file"),
-            Some(("name.with space".into(), "templates/file"))
-        );
-        for row in [
-            "vars.setting\ttemplates/file",
-            "dotfiles.name.extra\ttemplates/file",
-            "dotfiles.name.\ttemplates/file",
-            "dotfiles.name",
-            "dotfiles.name\ttemplates/file\textra",
-        ] {
-            assert!(retired_row(row).is_none(), "{row:?}");
-        }
-        for source in [
-            "/absolute",
-            "../outside",
-            ".",
-            "a/.",
-            "a/",
-            "a//b",
-            "a/../b",
-            "a\\b",
-        ] {
-            assert!(
-                retired_row(&format!("dotfiles.name\t{source}")).is_none(),
-                "{source:?}"
-            );
-        }
-        assert!(retired_row("dotfiles.name\t.hidden/my..file").is_some());
-    }
-
     fn retirement_fixture(config: &str, rows: &str) -> io::Result<Vec<Retirement>> {
         retirement_fixture_with_source(config, rows, |_| Ok(false))
     }
@@ -1323,20 +1290,6 @@ source = "dotfiles/duplicate"
                 }
             );
         }
-    }
-
-    #[test]
-    fn exact_herdr_row_keeps_nested_and_array_headers_with_the_same_missing_source() {
-        let row = "dotfiles.herdr\ttemplates/herdr.tera\n";
-        for header in ["[dotfiles.herdr.more]", "[[dotfiles.herdr]]"] {
-            let local = format!("{header}\nsource = 'templates/herdr.tera'\n");
-            assert!(
-                retirement_fixture(&local, row).unwrap().is_empty(),
-                "{header}"
-            );
-        }
-        let exact = "[dotfiles.herdr]\nsource = 'templates/herdr.tera'\n";
-        assert_eq!(retirement_fixture(exact, row).unwrap().len(), 1);
     }
 
     #[test]

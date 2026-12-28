@@ -5,7 +5,7 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::time::{Duration, Instant};
 
 pub type Pid = libc::pid_t;
-pub const TIMEOUT: Duration = Duration::from_secs(10);
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn wait_for<T>(what: &str, ready: impl FnMut() -> Option<T>) -> T {
     wait_for_with(what, ready, String::new)

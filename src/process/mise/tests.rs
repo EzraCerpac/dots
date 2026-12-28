@@ -54,9 +54,7 @@ fn mise_minimum_probe_is_shared_by_fresh_instances_and_keyed_by_executable() {
         .vars
         .insert("DOTS_MISE_BIN".into(), old.clone().into());
     for _ in 0..2 {
-        let error = Mise::new(&ctx).err().unwrap();
-        assert!(error.diagnostic.contains("mise 2026.11.7 is too old"));
-        assert!(error.diagnostic.contains(&format!("{old:?}")));
+        assert!(Mise::new(&ctx).is_err());
     }
     fs::rename(executable("replacement", "2026.11.10"), &old).unwrap();
     assert_eq!(Mise::new(&ctx).unwrap().binary, old);

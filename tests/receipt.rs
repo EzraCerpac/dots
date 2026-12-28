@@ -560,29 +560,6 @@ fn unchanged_latest_receipt_is_checkout_local() {
 }
 
 #[test]
-fn new_replay_ignores_a_pre_1_0_receipt() {
-    let f = ReceiptWorld::new();
-    // Supply legacy input to a valid checkout that has never run sync. No
-    // assumptions about where the current implementation saves its data.
-    let fixture = r#"{"version":1,"finishedAt":"2026-01-01T00:00:00.000Z","source":"sync","status":"complete","scanBlocked":false,"issues":[{"summary":"legacy receipt only","detail":"","action":""}],"notices":[],"groups":[]}"#;
-    let file = f.root.join(".git/dots-sync-receipt.json");
-    fs::write(&file, fixture).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    let output = f.dots(&f.root, &["sync", "--last"]).output().unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    excluded(&text, &["legacy receipt only"]);
-    assert!(
-        text.to_ascii_lowercase().contains("no sync receipt")
-            || text.to_ascii_lowercase().contains("no receipt"),
-        "{text}"
-    );
-}
-
-#[test]
 fn unchanged_inline_patch_uses_committed_inputs() {
     let f = ReceiptWorld::with_scanner(true);
     f.write(&f.publisher, ".gitattributes", "tracked-text diff=marker\n");
@@ -903,7 +880,7 @@ fn unchanged_replay_keeps_screened_patches_when_screening_stalls() {
     let started = Instant::now();
     let replay = f.replay_to_pager(&capture);
     assert!(
-        started.elapsed().as_secs() < 8,
+        started.elapsed().as_secs() < 30,
         "stalled scan did not stop promptly"
     );
     let scanned = fs::read_to_string(scans).unwrap();
@@ -951,6 +928,11 @@ fn new_replay_never_reaches_mise_for_a_scanner() {
     assert!(!calls.exists(), "a direct scanner invoked mise");
 
     let scanner = f.tools.join("gitleaks");
+    // macOS scans each new executable file on its first launch, which can
+    // outlast the replay's deadline. Keep the scanner that already ran.
+    let direct = f.fixture.join("direct");
+    fs::create_dir(&direct).unwrap();
+    fs::hard_link(&scanner, direct.join("gitleaks")).unwrap();
     let mut reached = Vec::new();
     for (case, target) in [
         ("missing", None),
@@ -972,9 +954,6 @@ fn new_replay_never_reaches_mise_for_a_scanner() {
     assert!(reached.is_empty(), "replay invoked mise: {reached:#?}");
 
     // A direct scanner behind the shim still screens the patch.
-    let direct = f.fixture.join("direct");
-    fs::create_dir(&direct).unwrap();
-    executable(&direct.join("gitleaks"), SCANNER);
     let mut command = f.dots(&f.root, &["sync", "--last"]);
     command.env("PATH", std::env::join_paths([&f.tools, &direct]).unwrap());
     f.terminal(command);

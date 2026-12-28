@@ -35,6 +35,45 @@ fn detached_result_deadline_preserves_admission() {
 }
 
 #[test]
+fn detached_idle_limit_restarts_on_output_within_the_deadline() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = fixture_context(fixture.path(), false);
+    let supervisor = Supervisor::new(&ctx, Mode::Direct);
+    let probe = |command, limit, idle| {
+        supervisor.probe_detached(
+            shell(command, &[]),
+            Duration::from_secs(limit),
+            Some(Duration::from_secs(idle)),
+        )
+    };
+    let start = Instant::now();
+    let output = probe(
+        "for i in 1 2 3 4 5 6; do sleep .5; printf . >&2; done",
+        60,
+        2,
+    )
+    .unwrap();
+    assert!(start.elapsed() > Duration::from_secs(2));
+    assert_eq!(output.stderr, b"......");
+
+    for (command, limit, idle) in [
+        ("printf . >&2; exec sleep 30", 60, 1),
+        ("while :; do printf . >&2; sleep .05; done", 1, 60),
+    ] {
+        let error = probe(command, limit, idle).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{command}: {error}");
+    }
+
+    // Closing one pipe is not output, so it must not restart the limit.
+    let start = Instant::now();
+    let error = probe("sleep 3; exec sleep 30 >&-", 60, 4).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(start.elapsed() < Duration::from_secs(6));
+    assert!(supervisor.state().children.is_empty());
+    assert!(!supervisor.cancelled());
+}
+
+#[test]
 fn detached_probe_never_signals_a_group_without_its_waitable_leader() {
     let fixture = tempfile::tempdir().unwrap();
     let ctx = fixture_context(fixture.path(), false);

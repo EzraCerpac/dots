@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use crate::process::Cwd;
 use crate::{Args, Ctx, Fail};
@@ -207,9 +207,8 @@ impl<'a> Brew<'a> {
         }
     }
 
-    fn list_version(&self, kind: Kind, token: &str) -> Result<Option<(String, String)>, Fail> {
-        let output = self
-            .command()?
+    fn list_versions(&self, kind: Kind, token: &str) -> Result<Output, Fail> {
+        self.command()?
             .args(["list", "--versions", kind.flag(), token])
             .output()
             .map_err(|error| {
@@ -217,13 +216,37 @@ impl<'a> Brew<'a> {
                     1,
                     format!("could not read Homebrew version for {token}: {error}"),
                 )
-            })?;
+            })
+    }
+
+    fn list_version(&self, kind: Kind, token: &str) -> Result<Option<(String, String)>, Fail> {
+        let output = self.list_versions(kind, token)?;
         Ok(output
             .status
             .success()
             .then(|| listed_package(&output.stdout))
             .flatten()
             .map(|(name, version)| (name.to_owned(), version.to_owned())))
+    }
+
+    fn inspect_untapped_formula(&self, token: &str) -> Result<Installation, Fail> {
+        // Unlike `brew list`, `brew list --versions` answers for an installed formula
+        // without starting Ruby, which takes about a second.
+        let listed = self.list_versions(Kind::Formula, token)?;
+        if listed.status.success()
+            && let Some((_, version)) = listed_package(&listed.stdout)
+        {
+            return Ok(Installation::Present(Some(version.to_owned())));
+        }
+        // Status 1 without output means there is no rack, so `brew list` would fail too.
+        if listed.status.code() == Some(1) && listed.stdout.is_empty() {
+            return Ok(Installation::Missing);
+        }
+        Ok(if self.list_installed(Kind::Formula, token)? {
+            Installation::Present(None)
+        } else {
+            Installation::Missing
+        })
     }
 
     fn inventory_root(&self, flag: &str) -> Result<PathBuf, Fail> {
@@ -248,11 +271,13 @@ impl<'a> Brew<'a> {
 
     fn inspect(&self, kind: Kind, token: &str) -> Result<Installation, Fail> {
         let Some((tap, name)) = token.rsplit_once('/') else {
-            return if self.list_installed(kind, token)? {
-                let version = self.list_version(kind, token)?.map(|(_, version)| version);
-                Ok(Installation::Present(version))
-            } else {
-                Ok(Installation::Missing)
+            return match kind {
+                Kind::Formula => self.inspect_untapped_formula(token),
+                Kind::Cask if self.list_installed(kind, token)? => {
+                    let version = self.list_version(kind, token)?.map(|(_, version)| version);
+                    Ok(Installation::Present(version))
+                }
+                Kind::Cask => Ok(Installation::Missing),
             };
         };
 
@@ -276,6 +301,24 @@ impl<'a> Brew<'a> {
                 Ok(Installation::Present(version.map(str::to_owned)))
             }
             Kind::Formula => {
+                let cellar = self.inventory_root("--cellar")?;
+                let from_tap = |rack: &Path, versions: &str| {
+                    versions.split_whitespace().all(|version| {
+                        !version.contains('/')
+                            && !matches!(version, "." | "..")
+                            && receipt_source(&rack.join(version), tap).is_some()
+                    })
+                };
+                // Naming the tap makes `brew list` start Ruby. The name alone reads the
+                // same rack, and the kegs' receipts say whether they came from the tap.
+                let rack = cellar.join(name);
+                if fs::symlink_metadata(&rack).is_ok_and(|metadata| metadata.is_dir())
+                    && let Some((listed, versions)) = self.list_version(kind, name)?
+                    && listed == name
+                    && from_tap(&rack, &versions)
+                {
+                    return Ok(Installation::Present(Some(versions)));
+                }
                 let Some((rack, versions)) = self.list_version(kind, token)? else {
                     return if self.list_installed(kind, name)? {
                         Ok(Installation::Unverified)
@@ -284,14 +327,8 @@ impl<'a> Brew<'a> {
                     };
                 };
                 // A Cellar rack is named by basename, even for a tap-qualified request.
-                let rack = self
-                    .inventory_root("--cellar")?
-                    .join(rack.rsplit('/').next().unwrap());
-                if versions.split_whitespace().all(|version| {
-                    !version.contains('/')
-                        && !matches!(version, "." | "..")
-                        && receipt_source(&rack.join(version), tap).is_some()
-                }) {
+                let rack = cellar.join(rack.rsplit('/').next().unwrap());
+                if from_tap(&rack, &versions) {
                     Ok(Installation::Present(Some(versions)))
                 } else {
                     Ok(Installation::Unverified)

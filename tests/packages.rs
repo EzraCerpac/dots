@@ -1401,6 +1401,100 @@ fn new_file_requests_refuse_unicode_aliases_before_mutating() {
 }
 
 #[test]
+fn new_file_adoption_checks_git_rules_for_many_files_together() {
+    let world = fixture("");
+    success(world.git().args(["init", "--quiet"]).output().unwrap());
+    let log = world.home().join("git-calls");
+    let path = env::var_os("PATH").unwrap();
+    let real = env::split_paths(&path)
+        .map(|directory| directory.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    script(
+        &bin(&world).join("git"),
+        &format!(
+            "printf 'call\\n' >> '{}'\nexec '{}' \"$@\"",
+            log.display(),
+            real.display()
+        ),
+    );
+    let targets: Vec<_> = (0..12)
+        .map(|index| world.home().join(format!("settings-{index}")))
+        .collect();
+    for target in &targets {
+        fs::write(target, "contents").unwrap();
+    }
+    let add = |targets: &[PathBuf]| {
+        fs::write(&log, "").unwrap();
+        let output = dots(&world)
+            .args(["add", "--base"])
+            .args(targets)
+            .output()
+            .unwrap();
+        (output, fs::read_to_string(&log).unwrap().lines().count())
+    };
+
+    // One ignored file refuses the whole request, wherever it stands.
+    let ignore = world.root().join(".gitignore");
+    fs::write(&ignore, "/dotfiles/settings-*\n!/dotfiles/settings-?\n").unwrap();
+    let (output, _) = add(&targets);
+    let error = failed(output, 2);
+    assert!(
+        error.contains("dotfiles/settings-10: the configuration's Git rules ignore"),
+        "{error}"
+    );
+    assert!(!world.root().join("dotfiles/settings-0").exists());
+
+    let (output, one) = add(&targets[..1]);
+    success(output);
+    fs::remove_file(ignore).unwrap();
+    let (output, many) = add(&targets[1..]);
+    success(output);
+    assert!(one > 0);
+    assert_eq!(many, one, "Git ran again for the additional files");
+    for target in targets {
+        assert!(fs::symlink_metadata(target).unwrap().is_symlink());
+    }
+}
+
+#[test]
+fn new_file_adoption_ignores_answers_from_a_failed_git_batch() {
+    let world = fixture("");
+    success(world.git().args(["init", "--quiet"]).output().unwrap());
+    fs::write(world.root().join(".gitignore"), "/dotfiles/second\n").unwrap();
+    let path = env::var_os("PATH").unwrap();
+    let real = env::split_paths(&path)
+        .map(|directory| directory.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    // The batch says that nothing is ignored, then dies.
+    script(
+        &bin(&world).join("git"),
+        &format!(
+            "case \"$*\" in *--stdin*) printf '\\0\\0\\0dotfiles/first\\0\\0\\0\\0dotfiles/second\\0'; touch '{}'; kill -9 $$;; esac\nexec '{}' \"$@\"",
+            world.home().join("batched").display(),
+            real.display()
+        ),
+    );
+    let targets = ["first", "second"].map(|name| world.home().join(name));
+    for target in &targets {
+        fs::write(target, "contents").unwrap();
+    }
+    let output = dots(&world)
+        .args(["add", "--base"])
+        .args(&targets)
+        .output()
+        .unwrap();
+    let error = failed(output, 2);
+    assert!(
+        error.contains("dotfiles/second: the configuration's Git rules ignore"),
+        "{error}"
+    );
+    assert!(world.home().join("batched").exists());
+    assert!(!world.root().join("dotfiles/first").exists());
+}
+
+#[test]
 fn new_file_requests_allow_distinct_entries_linked_to_the_same_inode() {
     let world = fixture("");
     let first = world.home().join("first");

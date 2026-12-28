@@ -22,13 +22,8 @@ pub fn run(ctx: &Ctx, args: &Args, run: &Run<'_>) -> Result<(), Fail> {
         .expect("required by grammar");
     let asset = args.get_one::<String>("asset").map(String::as_str);
     let path = selected_path(ctx, &scope(args), true)?.expect("add always selects a file");
-    let files = adopt::requests(ctx, Some(&path), requests.clone())?
-        .into_iter()
-        .map(|file| {
-            file.map(|file| adopt::prepare_add(ctx, run, file, &path))
-                .transpose()
-        })
-        .collect::<Result<Vec<_>, Fail>>()?;
+    let files = adopt::requests(ctx, Some(&path), requests.clone())?;
+    let files = adopt::prepare_adds(ctx, run, files, &path)?;
     let exceptions = requests
         .clone()
         .any(|r| !file_request(r))

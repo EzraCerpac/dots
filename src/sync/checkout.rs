@@ -683,17 +683,17 @@ fn apply(
         return Err(invalid("Git index changed while sync was running"));
     }
     super::verify_dev(git, &head)?;
+    let journal = File::open(pending)?;
     if !pending.join("started").exists() {
         write_synced(pending.join("started"), b"verified index\n")?;
-        File::open(pending)?.sync_all()?;
+        journal.sync_all()?;
     }
     let old = git.tree(&plan.before)?;
     let new = git.tree(&plan.after)?;
     let mut paths = Vec::new();
     if plan.checkout && !index_contains_after {
-        // Every step below must reach the disk before the next one, but only
-        // the full flush after the index install, or in `finish` when this
-        // stops early, has to wait for the drive.
+        // Order the steps on the shared device, then drain the drive cache
+        // before installing the index. On failure, finish attempts the drain.
         let root = Dir::open(git.root())?.ordered();
         let stage = Dir::open(pending)?.ordered();
         let done = |position| pending.join(format!("done-{position}"));
@@ -766,9 +766,15 @@ fn apply(
                 directory,
             )?;
             write_flushed(marker, b"applied\n", Flush::Ordered)?;
+            // Recovery trusts the name, so order its directory entry too.
+            // A later local deletion must not reach disk ahead of that name.
+            #[cfg(target_os = "macos")]
+            Flush::Ordered.sync(&journal)?;
             progress.path = None;
             paths.push(item);
         }
+        // Also cover a restart that found all markers already present.
+        journal.sync_all()?;
     } else {
         paths = changed(&old, &new);
     }
@@ -779,16 +785,15 @@ fn apply(
     if cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    if !index_contains_after {
-        if let Err(error) = write_index(&staged, directory) {
-            if !plan.checkout {
-                release_index(directory, pending)?;
-                retire_pending(directory, pending, progress)?;
-            }
-            return Err(error);
+    if !index_contains_after && let Err(error) = write_index(&staged, directory) {
+        if !plan.checkout {
+            release_index(directory, pending)?;
+            retire_pending(directory, pending, progress)?;
         }
-        File::open(directory)?.sync_all()?;
+        return Err(error);
     }
+    // The last run may have died between the index rename and this flush.
+    File::open(directory)?.sync_all()?;
     let update = (|| {
         super::verify_dev(git, &head)?;
         if head != plan.after {
@@ -821,7 +826,7 @@ fn apply(
         return Err(error);
     }
     write_synced(pending.join("finished"), b"installed index and dev\n")?;
-    File::open(pending)?.sync_all()?;
+    journal.sync_all()?;
     release_index(directory, pending)?;
     File::open(directory)?.sync_all()?;
     Ok(Installed {
@@ -1552,8 +1557,8 @@ mod tests {
         let before = commit("original");
         let after = commit("incoming");
         // Staged file, its name, the moved original (journal, then checkout),
-        // the published file, and the marker.
-        for step in 0..6 {
+        // the published file, the marker, and its directory entry.
+        for step in 0..7 {
             let dir = pending_checkout(&git, &before, &after);
             let pending = dir.join(PENDING);
             FAIL_BARRIER.set(Some(step));
@@ -1562,20 +1567,31 @@ mod tests {
             assert_eq!(FAIL_BARRIER.get(), None);
             assert_eq!(stopped.path.as_deref(), Some(Path::new("file")));
             assert_eq!(git.id(["rev-parse", "HEAD"]).unwrap(), before);
+            assert_eq!(
+                index_snapshot(&dir).unwrap(),
+                fs::read(pending.join("index.before")).unwrap()
+            );
             assert_eq!(pending.join("new-0").exists(), step > 0, "step {step}");
             let marked = pending.join("done-0").exists();
-            assert_eq!(marked, step == 5, "step {step}");
+            assert_eq!(marked, step >= 5, "step {step}");
             let kept = fs::read(pending.join("old-0")).or_else(|_| fs::read(&file));
             assert_eq!(kept.unwrap(), b"original", "step {step}");
             if step < 4 {
                 assert_ne!(fs::read(&file).ok().as_deref(), Some(&b"incoming"[..]));
             }
 
+            if marked {
+                fs::remove_file(&file).unwrap();
+            }
             assert!(finish(&git, &dir, || false).unwrap().is_some());
-            assert_eq!(fs::read(&file).unwrap(), b"incoming");
+            if marked {
+                assert!(!file.exists(), "replayed a completed path at step {step}");
+            } else {
+                assert_eq!(fs::read(&file).unwrap(), b"incoming");
+            }
             assert_eq!(git.id(["rev-parse", "HEAD"]).unwrap(), after);
         }
-        FAIL_BARRIER.set(Some(6));
+        FAIL_BARRIER.set(Some(7));
         let dir = pending_checkout(&git, &before, &after);
         assert!(finish(&git, &dir, || false).is_ok());
         assert_eq!(FAIL_BARRIER.take(), Some(0), "every barrier was covered");

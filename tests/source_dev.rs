@@ -3108,6 +3108,28 @@ impl<'a> Machine<'a> {
         dots_zero(&mut self.dots(&["--verbose", "sync"]))
     }
 
+    /// Sync, and list the targets of each native apply.
+    fn sync_applies(&self) -> Vec<String> {
+        let calls = self.state.join("applies");
+        let wrapper = self.state.join("mise-applies");
+        put(&calls, "");
+        script(
+            &wrapper,
+            &format!(
+                "args=$*\ncase \"$args\" in *' dotfiles apply --yes -- '*) echo \"${{args##* -- }}\" >> {calls};; esac\nexec {mise} \"$@\"",
+                calls = sh(&calls),
+                mise = sh(&self.mise),
+            ),
+        );
+        let receipt = dots_zero(
+            self.dots(&["--verbose", "sync"])
+                .env("DOTS_MISE_BIN", &wrapper),
+        );
+        absent(&receipt, "not pushed");
+        absent(&receipt, "rerun dots sync");
+        read(&calls).lines().map(str::to_owned).collect()
+    }
+
     fn replay(&self) -> String {
         dots_zero(&mut self.dots(&["--plain", "sync", "--last"]))
     }
@@ -3163,13 +3185,11 @@ sync_case!(active new_shared_sync_saves_encrypted_history_before_push, || {
             checkpoint = sh(&checkpoint),
         ),
     );
-    machine.source(
-        "config.toml",
-        format!(
-            "{}\n[dotfiles]\n\"~/.fixture-state\" = {{ mode = \"track\", encrypt = true }}\n",
-            f.config
-        ),
+    let config = format!(
+        "{}\n[dotfiles]\n\"~/.fixture-state\" = {{ mode = \"track\", encrypt = true }}\n",
+        f.config
     );
+    machine.source("config.toml", &config);
     machine.source(
         "config.local.toml",
         format!(
@@ -3219,9 +3239,34 @@ sync_case!(active new_shared_sync_saves_encrypted_history_before_push, || {
     );
     assert_eq!(read(&machine.home.join(".fixture-state")), content);
     assert_eq!(mode(&machine.home.join(".fixture-state")), 0o600);
+
+    // A tracked file that changes after sync's own checkpoint, here during the
+    // push, is saved by the dotfile apply that follows.
+    let config = config + &link(".fixture-link", "public");
+    machine.source("config.toml", config);
+    machine.sync();
+    let state = machine.home.join(".fixture-state");
+    f.hook(
+        &f.a,
+        "pre-push",
+        &format!("echo 'changed during the push' > {}", sh(&state)),
+    );
+    machine.source("public", "second public edit\n");
+    machine.sync();
+    assert_eq!(read(&state), "changed during the push\n");
+    let mut status = f.world.tool(&machine.mise);
+    machine.isolate(&mut status);
+    let status = success(
+        status
+            .current_dir(&f.a)
+            .args(["bootstrap", "dotfiles", "status", "--json"]),
+    );
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["history"]["unsaved"], serde_json::json!([]));
+
     assert_eq!(f.git(&history_remote, &["for-each-ref"]), "");
     assert_eq!(f.remote(), f.tip(&f.a));
-    assert_eq!(f.blob("dev", "public"), "public fixture edit");
+    assert_eq!(f.blob("dev", "public"), "second public edit");
     let public =
         finish(
             f.git_command(&f.origin)
@@ -3663,6 +3708,304 @@ copies_case!(
         assert_eq!(read(&a.home.join(".rendered")), "next template\n");
         assert_eq!(read(&a.home.join(".dependent")), "local edit\n");
         assert_eq!(read(&a.home.join(".consumer")), "sync update\n");
+    }
+);
+
+fn link(name: &str, source: &str) -> String {
+    format!("\"~/{name}\" = {{ source = {source:?}, mode = \"symlink\" }}\n")
+}
+
+copies_case!(
+    active new_links_already_in_place_share_one_native_apply,
+    false,
+    |_f, a, _b, config| {
+        let links = [".b", ".d", ".e", ".z"].map(|name| link(name, "link.txt"));
+        a.source("config.toml", config + &links.concat());
+        a.sync();
+        // The current copy ~/.copied does not split the links around it. The
+        // template may write, so the link after it waits for its turn.
+        assert_eq!(
+            a.sync_applies(),
+            ["~/.b ~/.d ~/.e ~/.linked", "~/.rendered", "~/.z"]
+        );
+        fs::remove_file(a.home.join(".d")).unwrap();
+        assert_eq!(
+            a.sync_applies(),
+            ["~/.b", "~/.d", "~/.e ~/.linked", "~/.rendered", "~/.z"]
+        );
+        assert_eq!(read(&a.home.join(".d")), "linked\n");
+    }
+);
+
+copies_case!(
+    active new_failure_of_a_shared_apply_is_reported_when_each_retry_succeeds,
+    false,
+    |_f, a, _b, config| {
+        let config = config + &link(".a", "link.txt") + &link(".b", "link.txt");
+        a.source("config.toml", &config);
+        a.sync();
+        let consumer = "\"~/.consumer\" = { content = \"ready\", depends = [\"~/.b\"] }\n";
+        a.source("config.toml", config + consumer);
+        let wrapper = a.state.join("mise-killed");
+        script(
+            &wrapper,
+            &format!(
+                "case \"$*\" in *' dotfiles apply --yes -- ~/.a ~/.b'*) kill -9 $$;; esac\nexec {} \"$@\"",
+                sh(&a.mise),
+            ),
+        );
+        let receipt = dots_zero(
+            a.dots(&["--verbose", "sync"])
+                .env("DOTS_MISE_BIN", &wrapper),
+        );
+        assert_eq!(receipt.matches("mise dotfile apply failed").count(), 1);
+        has(&receipt, "mise dotfile apply failed (signal 9)");
+        assert_eq!(read(&a.home.join(".a")), "linked\n");
+        assert_eq!(read(&a.home.join(".consumer")).trim(), "ready");
+        absent(&a.sync(), "rerun dots sync");
+    }
+);
+
+copies_case!(
+    active new_shared_apply_rechecks_changes_before_retry,
+    false,
+    |_f, a, _b, config| {
+        let config = config + &link(".a", "link.txt") + &link(".b", "link.txt");
+        a.source("config.toml", &config);
+        a.sync();
+        let consumer = "\"~/.consumer\" = { content = \"ready\", depends = [\"~/.b\"] }\n";
+        a.source("config.toml", config + consumer);
+        let wrapper = a.state.join("mise-changed");
+        script(
+            &wrapper,
+            &format!(
+                r#"case "$*" in
+                    *' dotfiles apply --yes -- ~/.a ~/.b'*) unlink "$HOME/.b"; echo edited > "$HOME/.b"; exit 1;;
+                    *' dotfiles apply --yes -- ~/.b') touch "$HOME/retried";;
+                esac
+                exec {} "$@""#,
+                sh(&a.mise),
+            ),
+        );
+        let receipt = dots_zero(
+            a.dots(&["--verbose", "sync"])
+                .env("DOTS_MISE_BIN", &wrapper),
+        );
+        has(&receipt, "Kept a changed or unmanaged dotfile");
+        assert_eq!(receipt.matches("mise dotfile apply failed").count(), 1);
+        has(&receipt, "dependency was blocked");
+        assert!(!a.home.join("retried").exists());
+        assert_eq!(read(&a.home.join(".b")), "edited\n");
+        assert!(!a.home.join(".consumer").exists());
+    }
+);
+
+/// Sync `links` into place, then sync again after adding `earlier`, which this
+/// second sync writes before it reaches the links.
+fn sync_links_after(a: &Machine<'_>, config: &str, links: &str, earlier: &str) -> String {
+    a.source("config.toml", format!("{config}{links}"));
+    let receipt = a.sync();
+    absent(&receipt, "rerun dots sync");
+    a.source("config.toml", format!("{config}{earlier}{links}"));
+    a.sync()
+}
+
+/// A template that is `then` once `sync_links_after` has written `MARKER`.
+const MARKER: &str = "\"~/.0\" = { content = \"\" }\n";
+fn once_marked(a: &Machine<'_>, then: &str, before: &str) -> String {
+    let marker = a.home.join(".0");
+    format!(
+        "{{% if '{}' is exists %}}{then}{{% else %}}{before}{{% endif %}}",
+        marker.display()
+    )
+}
+
+copies_case!(
+    active new_link_follows_a_root_that_an_earlier_target_changes,
+    false,
+    |_f, a, _b, config| {
+        a.source("primary/.implied", "primary\n");
+        a.source("secondary/.implied", "secondary\n");
+        let links = format!(
+            "\"~/.implied\" = {{ mode = \"symlink\" }}\n[settings.dotfiles]\nroot = \"{{{{ mise_config_dir }}}}/{}\"\n",
+            once_marked(&a, "secondary", "primary")
+        );
+        sync_links_after(&a, &config, &links, MARKER);
+        assert_eq!(read(&a.home.join(".implied")), "secondary\n");
+    }
+);
+
+copies_case!(
+    active new_link_follows_an_entry_that_starts_competing_for_its_target,
+    false,
+    |_f, a, _b, config| {
+        a.source("other.txt", "other\n");
+        let home = a.home.display();
+        let target = once_marked(&a, &format!("{home}/.a"), &format!("{home}/.x"));
+        let links = link(".a", "link.txt")
+            + &format!(
+                "\"~/.x\" = {{ source = \"other.txt\", mode = \"symlink\", variants = [{{ target = \"{target}\" }}] }}\n"
+            );
+        sync_links_after(&a, &config, &links, MARKER);
+        assert_eq!(read(&a.home.join(".a")), "other\n");
+    }
+);
+
+copies_case!(
+    active new_link_whose_glob_gains_a_match_is_reported,
+    false,
+    |_f, a, _b, config| {
+        a.source("glob/one", "one\n");
+        let second = a.root.join("glob/two");
+        let receipt = sync_links_after(
+            &a,
+            &config,
+            &link(".glob", "glob/*"),
+            &format!("{second:?} = {{ content = \"two\" }}\n"),
+        );
+        assert!(second.exists(), "{receipt}");
+        has(&receipt, "mise dotfile apply failed");
+    }
+);
+
+copies_case!(
+    active new_link_whose_declared_target_moves_is_reported,
+    false,
+    |_f, a, _b, config| {
+        let home = a.home.display();
+        let target = once_marked(&a, &format!("{home}/.moved"), &format!("{home}/.a"));
+        let links = format!(
+            "[dotfiles.\"~/.a\"]\nsource = \"link.txt\"\nmode = \"symlink\"\n[[dotfiles.\"~/.a\".variants]]\ntarget = \"{target}\"\n"
+        );
+        has(
+            &sync_links_after(&a, &config, &links, MARKER),
+            "mise dotfile apply failed",
+        );
+    }
+);
+
+copies_case!(
+    active new_merge_edit_of_a_link_already_in_place_is_applied,
+    false,
+    |_f, a, _b, config| {
+        a.target("app.toml", "x = 1\n");
+        let source = a.home.join("app.toml");
+        let source = source.to_str().unwrap();
+        let edit = format!("\"~/.app.toml/keys\" = {{ source = {source:?}, merge = true }}\n");
+        sync_links_after(&a, &config, &link(".app.toml", source), &edit);
+        // Mise replaces a link to the merge source with a copy it can edit.
+        let deployed = a.home.join(".app.toml");
+        assert!(fs::read_link(&deployed).is_err());
+        assert_eq!(read(&deployed), "x = 1\n");
+    }
+);
+
+copies_case!(
+    active new_link_follows_configuration_that_this_sync_deploys,
+    false,
+    |_f, a, _b, config| {
+        a.target("one", "one\n");
+        a.target("two", "two\n");
+        a.source(
+            "conf.d/10-links.toml",
+            format!("[dotfiles]\n{}", link(".z", "~/one")),
+        );
+        a.source("late.toml", format!("[dotfiles]\n{}", link(".z", "~/two")));
+        let late = a.root.join("conf.d/20-late.toml");
+        let deploy = format!("{late:?} = {{ source = \"late.toml\", mode = \"template\" }}\n");
+        sync_links_after(&a, &config, &link(".y", "link.txt"), &deploy);
+        assert_eq!(read(&a.home.join(".z")), "two\n");
+    }
+);
+
+copies_case!(
+    active new_link_missing_its_source_under_the_reload_profile_is_reported,
+    false,
+    |_f, a, _b, config| {
+        a.source("laptop,host-fixture/.implied", "implied\n");
+        a.source(
+            "config.toml",
+            format!(
+                "{config}\"~/.implied\" = {{ mode = \"symlink\" }}\n\n[settings.dotfiles]\nroot = \"{{{{ mise_config_dir }}}}/{{{{ env.MISE_ENV }}}}\"\n"
+            ),
+        );
+        let receipt = a.sync();
+        assert!(a.home.join(".implied").exists(), "{receipt}");
+        a.source(
+            "config.local.toml",
+            "[history.reload]\n\"~/.unused\" = \":\"\n",
+        );
+        has(&a.sync(), "mise dotfile apply failed");
+    }
+);
+
+copies_case!(
+    active new_template_is_rendered_in_the_apply_environment,
+    true,
+    |_f, a, _b, _config| {
+        a.source(
+            "template.tera",
+            "{{ get_env(name='MISE_NO_HOOKS', default='unset') }}\n",
+        );
+        // Outside sync, the template renders as sync's status reads it.
+        a.deploy();
+        assert_eq!(read(&a.home.join(".rendered")), "0\n");
+        a.sync();
+        assert_eq!(read(&a.home.join(".rendered")), "1\n");
+    }
+);
+
+copies_case!(
+    active new_link_whose_source_this_sync_removed_is_reported,
+    false,
+    |_f, a, _b, config| {
+        let config = format!("{config}\"~/.b\" = {{ source = \"~/.a\", mode = \"symlink\" }}\n");
+        a.target(".a", "source\n");
+        a.source("config.toml", &config);
+        a.sync();
+        assert_eq!(read(&a.home.join(".b")), "source\n");
+        a.source(
+            "config.toml",
+            format!("{config}\"~/.a\" = {{ mode = \"absent\" }}\n"),
+        );
+        let receipt = a.sync();
+        assert!(!a.home.join(".a").exists(), "{receipt}");
+        has(&receipt, "mise dotfile apply failed");
+    }
+);
+
+copies_case!(
+    active new_template_sees_a_directory_pruned_for_an_applied_absent_target,
+    false,
+    |_f, a, _b, config| {
+        let directory = a.home.join(".parent");
+        a.source(
+            "consumer.tera",
+            format!(
+                "{{% if {:?} is dir %}}present{{% else %}}pruned{{% endif %}}\n",
+                directory.to_str().unwrap()
+            ),
+        );
+        let declare = |target: &str| {
+            a.source(
+                "config.toml",
+                format!(
+                    "{config}\"~/.parent/file\" = {{ {target} }}\n\"~/.consumer\" = {{ source = \"consumer.tera\", mode = \"template\", depends = [\"~/.parent/file\"] }}\n"
+                ),
+            );
+            a.sync();
+        };
+        declare("content = \"created\"");
+        // An unmanaged neighbour keeps mise from removing the directory it
+        // made until a later apply, when the target itself is long gone.
+        a.target(".parent/neighbour", "");
+        declare("mode = \"absent\"");
+        assert!(!directory.join("file").exists());
+        assert_eq!(read(&a.home.join(".consumer")), "present\n");
+        fs::remove_file(directory.join("neighbour")).unwrap();
+        a.sync();
+        assert!(!directory.exists());
+        assert_eq!(read(&a.home.join(".consumer")), "pruned\n");
     }
 );
 

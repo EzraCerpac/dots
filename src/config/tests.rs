@@ -106,7 +106,7 @@ fn bootstrap_alone_reads_a_single_caller_mise_env_profile_before_selection() {
 fn base_vars_keep_raw_strings_and_atomic_doc_edits_keep_the_referent_mode() {
     let (_temp, env, root) = fixture();
     let referent = env.cwd.join("existing.toml");
-    let source = "[\"vars\"] # header\n\"dots_profiles\" = \"laptop server\" # roles\ndots_self_updating_casks = \"one two\"\n";
+    let source = "[\"vars\"] # header\n\"dots_profiles\" = \"server laptop server\" # roles\ndots_self_updating_casks = \"one two\"\n";
     fs::write(&referent, source).unwrap();
     fs::set_permissions(&referent, fs::Permissions::from_mode(0o640)).unwrap();
     let config = root.path().join("config.toml");
@@ -117,7 +117,7 @@ fn base_vars_keep_raw_strings_and_atomic_doc_edits_keep_the_referent_mode() {
     )
     .unwrap();
     let vars = Vars::read(&root).unwrap();
-    assert_eq!(vars.profiles, ["laptop", "server"]);
+    assert_eq!(vars.profiles, ["server", "laptop"]);
     assert_eq!(vars.self_updating_casks, ["one", "two"]);
     let mut doc = Doc::open(&config).unwrap();
     doc.document["vars"]["dots_source_repo"] = toml_edit::value("example/dotfiles");

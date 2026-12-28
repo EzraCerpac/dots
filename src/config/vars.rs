@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -69,6 +70,7 @@ pub(super) fn profiles(document: &DocumentMut, path: &Path) -> Result<Vec<String
         .as_str()
         .ok_or_else(|| file_error(path, "[vars] dots_profiles must be a string"))?;
     let mut names = Vec::new();
+    let mut seen = HashSet::new();
     for name in value.split_whitespace() {
         if !valid_id(name) || matches!(name, "base" | "local") || name.starts_with("host-") {
             return Err(Fail::usage(format!(
@@ -76,7 +78,7 @@ pub(super) fn profiles(document: &DocumentMut, path: &Path) -> Result<Vec<String
                 path.display()
             )));
         }
-        if !names.iter().any(|profile| profile == name) {
+        if seen.insert(name) {
             names.push(name.to_owned());
         }
     }

@@ -1401,6 +1401,100 @@ fn new_file_requests_refuse_unicode_aliases_before_mutating() {
 }
 
 #[test]
+fn new_file_adoption_checks_git_rules_for_many_files_together() {
+    let world = fixture("");
+    success(world.git().args(["init", "--quiet"]).output().unwrap());
+    let log = world.home().join("git-calls");
+    let path = env::var_os("PATH").unwrap();
+    let real = env::split_paths(&path)
+        .map(|directory| directory.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    script(
+        &bin(&world).join("git"),
+        &format!(
+            "printf 'call\\n' >> '{}'\nexec '{}' \"$@\"",
+            log.display(),
+            real.display()
+        ),
+    );
+    let targets: Vec<_> = (0..12)
+        .map(|index| world.home().join(format!("settings-{index}")))
+        .collect();
+    for target in &targets {
+        fs::write(target, "contents").unwrap();
+    }
+    let add = |targets: &[PathBuf]| {
+        fs::write(&log, "").unwrap();
+        let output = dots(&world)
+            .args(["add", "--base"])
+            .args(targets)
+            .output()
+            .unwrap();
+        (output, fs::read_to_string(&log).unwrap().lines().count())
+    };
+
+    // One ignored file refuses the whole request, wherever it stands.
+    let ignore = world.root().join(".gitignore");
+    fs::write(&ignore, "/dotfiles/settings-*\n!/dotfiles/settings-?\n").unwrap();
+    let (output, _) = add(&targets);
+    let error = failed(output, 2);
+    assert!(
+        error.contains("dotfiles/settings-10: the configuration's Git rules ignore"),
+        "{error}"
+    );
+    assert!(!world.root().join("dotfiles/settings-0").exists());
+
+    let (output, one) = add(&targets[..1]);
+    success(output);
+    fs::remove_file(ignore).unwrap();
+    let (output, many) = add(&targets[1..]);
+    success(output);
+    assert!(one > 0);
+    assert_eq!(many, one, "Git ran again for the additional files");
+    for target in targets {
+        assert!(fs::symlink_metadata(target).unwrap().is_symlink());
+    }
+}
+
+#[test]
+fn new_file_adoption_ignores_answers_from_a_failed_git_batch() {
+    let world = fixture("");
+    success(world.git().args(["init", "--quiet"]).output().unwrap());
+    fs::write(world.root().join(".gitignore"), "/dotfiles/second\n").unwrap();
+    let path = env::var_os("PATH").unwrap();
+    let real = env::split_paths(&path)
+        .map(|directory| directory.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    // The batch says that nothing is ignored, then dies.
+    script(
+        &bin(&world).join("git"),
+        &format!(
+            "case \"$*\" in *--stdin*) printf '\\0\\0\\0dotfiles/first\\0\\0\\0\\0dotfiles/second\\0'; touch '{}'; kill -9 $$;; esac\nexec '{}' \"$@\"",
+            world.home().join("batched").display(),
+            real.display()
+        ),
+    );
+    let targets = ["first", "second"].map(|name| world.home().join(name));
+    for target in &targets {
+        fs::write(target, "contents").unwrap();
+    }
+    let output = dots(&world)
+        .args(["add", "--base"])
+        .args(&targets)
+        .output()
+        .unwrap();
+    let error = failed(output, 2);
+    assert!(
+        error.contains("dotfiles/second: the configuration's Git rules ignore"),
+        "{error}"
+    );
+    assert!(world.home().join("batched").exists());
+    assert!(!world.root().join("dotfiles/first").exists());
+}
+
+#[test]
 fn new_file_requests_allow_distinct_entries_linked_to_the_same_inode() {
     let world = fixture("");
     let first = world.home().join("first");
@@ -1746,6 +1840,64 @@ esac"#,
     child.wait().unwrap();
     assert!(ready, "manager settings query did not start");
     assert_eq!(status.and_then(|status| status.code()), Some(130));
+}
+
+#[test]
+fn new_github_add_cancels_a_stalled_release_lookup() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let world = fixture("");
+    fake_mise(&world, "exit 91");
+    let config = world.root().join("config.toml");
+    let before = fs::read(&config).unwrap();
+    // A proxy that accepts the request to connect to GitHub and never answers.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let mut child = dots(&world)
+        .env("HTTPS_PROXY", &url)
+        .args(["add", "--base", "https://github.com/OWNER/NAME"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let connection = loop {
+        match proxy.accept() {
+            Ok((connection, _)) => break Some(connection),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break None,
+        }
+    };
+    let mut request = [0; 7];
+    let requested = connection.as_ref().is_some_and(|mut connection| {
+        connection.set_nonblocking(false).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        connection.read_exact(&mut request).is_ok()
+    });
+    if requested {
+        assert_eq!(
+            unsafe { nix::libc::kill(child.id() as i32, nix::libc::SIGINT) },
+            0
+        );
+    }
+    // The lookup's own limit is 60 seconds.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        let status = child.try_wait().unwrap();
+        if status.is_some() || Instant::now() >= deadline || !requested {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if status.is_none() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert_eq!(&request, b"CONNECT", "the lookup did not start");
+    assert_eq!(status.and_then(|status| status.code()), Some(130));
+    assert_eq!(fs::read(config).unwrap(), before);
 }
 
 #[test]

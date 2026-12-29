@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
-use std::io::{BufReader, Read as _, Write as _};
+use std::io::{BufReader, Read as _, Seek as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,6 +10,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::Fail;
 use crate::config::{RepoSetting, Vars, selection};
+use crate::sync::validation::{batch_len, blob_header, next_blob};
 
 use super::checkpoint::{LEGACY_RESTORE, MARKER, STAGING, legacy_marker};
 use super::keys::{self, LocalSettings};
@@ -1888,6 +1889,7 @@ fn verify_tree(
     let mut cmd = local_git(native, store)?;
     cmd.args(["ls-tree", "-r", "-t", "-z", commit]);
     let tree = native.output(cmd, "could not inspect private checkpoint objects")?;
+    let mut envelopes = Vec::new();
     for row in tree.split(|&byte| byte == 0).filter(|row| !row.is_empty()) {
         let line = std::str::from_utf8(row).map_err(|_| unsafe_tree())?;
         let (object, path) = line.split_once('\t').ok_or_else(unsafe_tree)?;
@@ -1929,7 +1931,7 @@ fn verify_tree(
         {
             return Err(unsafe_tree());
         }
-        check_envelope(native, store, oid, path)?;
+        envelopes.push((oid, path));
         for directory in live.ancestors().skip(1).take_while(|dir| *dir != home) {
             if !exists(directory)? {
                 let relative = directory.strip_prefix(&home).map_err(|_| unsafe_tree())?;
@@ -1940,6 +1942,7 @@ fn verify_tree(
             }
         }
     }
+    check_envelopes(native, store, &envelopes)?;
     let mut missing = BTreeSet::new();
     for (path, mode) in &manifest.permissions {
         let (stem, suffix) = path.split_once('/').ok_or_else(unsafe_tree)?;
@@ -1984,17 +1987,52 @@ fn verify_tree(
     })
 }
 
-fn check_envelope(
+fn check_envelopes(
     native: &Native<'_, '_>,
     store: &Path,
-    oid: &str,
-    path: &str,
+    envelopes: &[(&str, &str)],
 ) -> Result<(), Fail> {
-    let mut cmd = local_git(native, store)?;
-    cmd.args(["cat-file", "blob", oid]);
-    let blob = native.output(cmd, "could not inspect the encrypted checkpoint envelope")?;
-    if !regular_envelope(&blob, path) {
-        return Err(unsafe_tree());
+    if envelopes.is_empty() {
+        return Ok(());
+    }
+    let unread = || blocked("could not inspect the encrypted checkpoint envelope");
+    let cat = |option: &str, envelopes: &[(&str, &str)]| {
+        let mut ids = tempfile::tempfile().map_err(|_| unread())?;
+        for (oid, _) in envelopes {
+            writeln!(ids, "{oid}").map_err(|_| unread())?;
+        }
+        ids.rewind().map_err(|_| unread())?;
+        let mut cmd = local_git(native, store)?;
+        cmd.args(["cat-file", option]);
+        let output = native.probe_with_stdin(cmd, ids.into(), &unread().diagnostic)?;
+        if !output.status.success() {
+            return Err(unread());
+        }
+        Ok(output.stdout)
+    };
+    // Sizes only bound how much is read at once, so one envelope needs none.
+    let mut sizes = vec![0];
+    if envelopes.len() > 1 {
+        let checks = cat("--batch-check", envelopes)?;
+        let mut headers = checks.as_slice();
+        sizes = envelopes
+            .iter()
+            .map(|(oid, _)| blob_header(&mut headers, oid).map_err(|_| unread()))
+            .collect::<Result<_, _>>()?;
+    }
+    let mut start = 0;
+    while start < envelopes.len() {
+        let batch = &envelopes[start..start + batch_len(&sizes[start..])];
+        start += batch.len();
+        let output = cat("--batch", batch)?;
+        let mut blobs = output.as_slice();
+        for (oid, path) in batch {
+            // A missing object is reported in its record, not in the exit status.
+            let blob = next_blob(&mut blobs, oid).map_err(|_| unread())?;
+            if !regular_envelope(blob, path) {
+                return Err(unsafe_tree());
+            }
+        }
     }
     Ok(())
 }
@@ -2064,4 +2102,80 @@ fn history_conflict() -> Fail {
     blocked(
         "mise could not restore private settings: both sides changed the same lines; resolve the native history conflict before retrying",
     )
+}
+
+#[cfg(test)]
+#[test]
+fn a_later_tree_is_refused_for_an_envelope_that_does_not_name_its_path() {
+    super::native::tests::in_world(|native, world| {
+        const STREAM: &str = "home@host-fixture/app/";
+        let envelope = |name: &str| {
+            let mut bytes = b"mise-encrypted-file-v1\n\x84".to_vec();
+            let path = format!("{STREAM}{name}");
+            for text in [
+                "path",
+                &path,
+                "mode",
+                "100644",
+                "scheme",
+                "age",
+                "ciphertext",
+            ] {
+                bytes.push(0xa0 | text.len() as u8);
+                bytes.extend(text.as_bytes());
+            }
+            bytes.extend(b"\xc4\x01x");
+            bytes
+        };
+        let home = native.home().unwrap();
+        fs::create_dir(home.join("app")).unwrap();
+        let checkout = world.join("checkout");
+        let store = checkout.join(".git");
+        fs::create_dir_all(checkout.join(STREAM)).unwrap();
+        fs::create_dir(checkout.join(".mise-history")).unwrap();
+        let tracked = |name| {
+            serde_json::json!({
+                "path": format!("home/app/{name}"),
+                "encrypt": true,
+                "variants": [{ "profile": "host-fixture" }],
+            })
+        };
+        let manifest = serde_json::json!({
+            "enrollment": [tracked("a"), tracked("b")],
+            "permissions": { format!("{STREAM}a"): 0o600, format!("{STREAM}b"): 0o600 },
+        });
+        fs::write(
+            checkout.join(".mise-history/manifest.json"),
+            manifest.to_string(),
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let mut cmd = native.git(None).unwrap();
+            cmd.arg("-C").arg(&checkout);
+            cmd.args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@invalid",
+            ]);
+            cmd.args(args);
+            native.text(cmd, "fixture Git failed").unwrap()
+        };
+        git(&["init"]);
+        fs::write(checkout.join(STREAM).join("a"), envelope("a")).unwrap();
+        let paths = ["a", "b"].map(|name| home.join("app").join(name));
+        let verify = |second: &[u8]| {
+            fs::write(checkout.join(STREAM).join("b"), second).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-m", "Fixture"]);
+            let commit = git(&["rev-parse", "HEAD"]);
+            verify_tree(native, &store, commit.trim(), "host-fixture", &paths)
+                .map(|tree| tree.paths.len())
+                .map_err(|error| error.diagnostic)
+        };
+        assert_eq!(verify(&envelope("b")), Ok(2));
+        // This object just passed, but at another path.
+        assert_eq!(verify(&envelope("a")), Err(unsafe_tree().diagnostic));
+        assert_eq!(verify(b"plaintext"), Err(unsafe_tree().diagnostic));
+    });
 }

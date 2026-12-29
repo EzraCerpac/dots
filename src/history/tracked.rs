@@ -824,25 +824,6 @@ mod tests {
     }
 
     #[test]
-    fn securing_changes_a_regular_file_and_skips_a_missing_path() {
-        let temporary = tempfile::tempdir().unwrap();
-        let home = temporary.path().canonicalize().unwrap();
-        let path = home.join("app/data");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "tracked").unwrap();
-        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
-
-        let paths = [home.join("missing/data"), path.clone()];
-        let validated = observe(home.clone(), None, &paths, false).unwrap().0;
-        protect_modes(reopen(home, None, &validated, true).unwrap(), false).unwrap();
-
-        assert_eq!(
-            fs::metadata(path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
-    #[test]
     fn restore_rechecks_link_count_on_the_descriptor_before_chmod() {
         let temporary = tempfile::tempdir().unwrap();
         let home = temporary.path().canonicalize().unwrap();

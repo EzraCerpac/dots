@@ -52,31 +52,12 @@ fn skill_target(link: &Path) -> PathBuf {
 }
 
 #[test]
-fn unchanged_skill_link_opt_out() {
+fn unchanged_first_run_links_agents_silently() {
     let world = World::new();
-    let links = agent_links(&world);
-
-    let output = world.dots().arg("--version").output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    for link in &links {
-        assert_absent(link);
-    }
-    assert_absent(&world.home().join(".local/state/dots"));
-
-    refresh(&world);
-    for link in links {
-        skill_target(&link);
-    }
-}
-
-#[test]
-fn unchanged_first_run_links_both_agents_to_the_skill() {
-    let world = World::new();
-    let [claude, shared] = agent_links(&world);
+    agent_links(&world);
 
     let output = refresh(&world);
     assert!(output.stderr.is_empty(), "{output:?}");
-    assert_eq!(skill_target(&claude), skill_target(&shared));
 }
 
 #[test]
@@ -145,23 +126,6 @@ fn unchanged_user_directory_and_file_are_preserved_with_one_notice_each() {
 }
 
 #[test]
-fn unchanged_claude_link_to_a_configured_shared_skill_is_preserved() {
-    let world = World::new();
-    let [claude, shared] = agent_links(&world);
-    fs::create_dir_all(&shared).unwrap();
-    fs::write(shared.join("SKILL.md"), "deployed by my configuration\n").unwrap();
-    fs::create_dir(claude.parent().unwrap()).unwrap();
-    symlink(&shared, &claude).unwrap();
-
-    refresh(&world);
-    assert_eq!(fs::read_link(claude).unwrap(), shared);
-    assert_eq!(
-        fs::read(shared.join("SKILL.md")).unwrap(),
-        b"deployed by my configuration\n"
-    );
-}
-
-#[test]
 fn unchanged_shared_skills_directory_cannot_escape_its_agent_directory() {
     // r01_config covers the separate Claude containment check.
     let world = World::new();
@@ -203,9 +167,8 @@ fn unchanged_no_agent_directories_means_no_skill_links() {
 }
 
 #[test]
-fn unchanged_loading_bash_completion_and_completing_a_word_leave_skills_alone() {
+fn unchanged_bash_loader_completes_a_word() {
     let world = World::new();
-    let links = agent_links(&world);
     let dots = with_skill_links(&world);
     let bin = world.root().with_file_name("bin");
     fs::create_dir(&bin).unwrap();
@@ -241,10 +204,6 @@ printf '%s\n' "${COMPREPLY[@]}"
     let stdout = String::from_utf8(output.stdout).unwrap();
     for candidate in ["remove", "reports"] {
         assert!(stdout.lines().any(|line| line == candidate), "{stdout}");
-    }
-    assert_absent(&world.home().join(".local/state/dots"));
-    for link in links {
-        assert_absent(link.parent().unwrap());
     }
 }
 

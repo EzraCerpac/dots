@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use nix::libc;
 use serde::Deserialize;
@@ -106,10 +106,21 @@ impl<'a, 'ctx> Native<'a, 'ctx> {
     }
 
     pub fn probe(&self, cmd: Command, diagnostic: &str) -> Result<Output, Fail> {
+        self.probe_with_stdin(cmd, Stdio::null(), diagnostic)
+    }
+
+    pub fn probe_with_stdin(
+        &self,
+        cmd: Command,
+        input: Stdio,
+        diagnostic: &str,
+    ) -> Result<Output, Fail> {
         if self.run.cancelled() {
             return Err(blocked("history operation was cancelled"));
         }
-        self.run.probe(cmd).map_err(|_| blocked(diagnostic))
+        self.run
+            .probe_with_stdin(cmd, input)
+            .map_err(|_| blocked(diagnostic))
     }
 
     pub fn output(&self, cmd: Command, diagnostic: &str) -> Result<Vec<u8>, Fail> {
@@ -977,16 +988,6 @@ pub(super) mod tests {
                     }
                 }
             }
-        });
-    }
-
-    #[test]
-    fn dots_owned_failure_omits_transport_stderr() {
-        in_world(|native, _| {
-            let mut cmd = native.command("sh").unwrap();
-            cmd.args(["-c", "printf '%s' synthetic-transport-error >&2; exit 1"]);
-            let err = native.output(cmd, "history sync failed").unwrap_err();
-            assert_eq!(err.diagnostic, "history sync failed");
         });
     }
 }

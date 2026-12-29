@@ -43,12 +43,14 @@ pub fn run(ctx: &Ctx, args: &Args, run: &Run<'_>) -> Result<(), Fail> {
 
     let mut seen = BTreeSet::new();
     let mut plans = Vec::new();
+    let mut scan = adopt::Scan::default();
     for (request, file) in requests.zip(files) {
         if let Some(file) = file {
             plans.push(Plan::File(adopt::prepare_remove(
                 ctx,
                 file,
                 selected.as_deref(),
+                &mut scan,
             )?));
             continue;
         }

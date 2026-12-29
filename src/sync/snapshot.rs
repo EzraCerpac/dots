@@ -264,6 +264,16 @@ impl<'a> Scratch<'a> {
         {
             return Err(missing_scanner(run));
         }
+        // Excluding the included commit itself leaves nothing to scan, but sync
+        // still requires gitleaks. Any other range is scanned, even one that
+        // may turn out empty.
+        if excludes.contains(&include.as_str()) {
+            return if scanner.is_absolute() && crate::process::is_executable(&scanner) {
+                Ok(BTreeMap::new())
+            } else {
+                Err(missing_scanner(run))
+            };
+        }
         let mut cmd = run
             .ctx()
             .command(scanner, Cwd::Root)
@@ -589,6 +599,27 @@ mod tests {
             scratch.scan(&run, &revision, &[]),
             Err(ScanError::Failed)
         ));
+
+        // Only a range that excludes its own full commit ID skips the scanner.
+        let child = fixture_commit(&git, "child");
+        assert!(scratch.scan(&run, &child, &[&child]).unwrap().is_empty());
+        assert!(
+            scratch
+                .scan(&run, &child, &[&revision, &child])
+                .unwrap()
+                .is_empty()
+        );
+        for (include, excludes) in [
+            (&child, vec![revision.as_str()]),
+            (&revision, vec![child.as_str()]),
+            (&child, vec![child.as_str(), "dev"]),
+            (&child, vec![&child[..12]]),
+        ] {
+            assert!(matches!(
+                scratch.scan(&run, include, &excludes),
+                Err(ScanError::Failed)
+            ));
+        }
     }
 
     #[test]

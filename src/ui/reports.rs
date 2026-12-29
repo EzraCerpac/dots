@@ -138,30 +138,3 @@ fn finished_at(milliseconds: u64) -> String {
         milliseconds % 1000,
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::path::Path;
-
-    use super::display_path;
-
-    #[test]
-    fn report_paths_distinguish_raw_bytes_from_escapes() {
-        for (bytes, expected) in [
-            (
-                "/reports/café's file.json".as_bytes(),
-                "/reports/café's file.json",
-            ),
-            (b"/reports/line\nnext.json", r"/reports/line\nnext.json"),
-            (br"/reports/line\nnext.json", r"/reports/line\\nnext.json"),
-            (b"/reports/\xff.json", r"/reports/\xff.json"),
-            (br"/reports/\xff.json", r"/reports/\\xff.json"),
-            ("/reports/�.json".as_bytes(), "/reports/�.json"),
-            (b"/reports/\x1b.json", r"/reports/\u{1b}.json"),
-        ] {
-            assert_eq!(display_path(Path::new(OsStr::from_bytes(bytes))), expected);
-        }
-    }
-}

@@ -1,10 +1,10 @@
 mod grammar;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::Path;
 
-use crate::{Env, Fail, config::Root};
+use crate::{Env, Fail, config::Root, config_commands::ExecutableOrigin};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shell {
@@ -68,12 +68,38 @@ pub fn complete(request: Request<'_>) -> Response {
     grammar::complete(words, cursor, cwd, Some(root))
 }
 
-pub fn script(shell: Shell) -> Result<&'static str, Fail> {
-    Ok(match shell {
-        Shell::Bash => include_str!("dots.bash"),
-        Shell::Zsh => include_str!("_dots"),
-        Shell::Fish => include_str!("dots.fish"),
-    })
+/// `program` is the name this process was started with.
+pub fn script(shell: Shell, program: &OsStr) -> String {
+    let direct = behind_shim(Path::new(program)).unwrap_or_default();
+    let (template, quoted) = match shell {
+        Shell::Bash => (include_str!("dots.bash"), direct.replace('\'', r"'\''")),
+        Shell::Zsh => (include_str!("_dots"), direct.replace('\'', r"'\''")),
+        Shell::Fish => (
+            include_str!("dots.fish"),
+            direct.replace('\\', r"\\").replace('\'', r"\'"),
+        ),
+    };
+    template.replacen("@DIRECT@", &format!("'{quoted}'"), 1)
+}
+
+/// The path by which a mise shim started this process, if completion may use it
+/// without the shim. It names the requested version, such as `latest`, so it
+/// follows upgrades. With mise activated in the shell, `dots` is no shim and
+/// starts under its bare name.
+fn behind_shim(program: &Path) -> Option<&str> {
+    let mut env = Env::current().ok()?;
+    let origin = ExecutableOrigin::current(&env).ok()?;
+    if origin.installer != "mise"
+        || !program.is_absolute()
+        || program.canonicalize().ok()? != origin.path
+    {
+        return None;
+    }
+    // Without the shim, completion does not see mise's own environment, which
+    // may be what chose this root.
+    let root = Root::resolve(&env).ok()?;
+    env.vars.remove(OsStr::new("DOTS_ROOT"));
+    (Root::resolve(&env).ok()?.path() == root.path()).then_some(program.to_str()?)
 }
 
 pub fn query(args: &[OsString]) -> Result<u8, Fail> {

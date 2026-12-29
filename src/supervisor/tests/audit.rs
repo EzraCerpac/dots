@@ -145,7 +145,11 @@ fn audit_spawns_require_waitable_sigchld() {
 
         let marker = path.join("spawned");
         let error = detached
-            .probe_detached(shell(": > \"$1\"", &[&marker]), Duration::from_secs(2))
+            .probe_detached(
+                shell(": > \"$1\"", &[&marker]),
+                Duration::from_secs(2),
+                None,
+            )
             .unwrap_err();
         assert!(
             error.to_string().contains("requires waitable child"),

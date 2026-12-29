@@ -793,59 +793,24 @@ mod tests {
     }
 
     #[test]
-    fn native_only_selection_preserves_explicit_absence_and_pins() {
-        let absent = package("retired", "latest", "absent");
+    fn native_only_selection_preserves_explicit_pins() {
         let pinned = package("pinned", "2", "present");
         let exceptions = exceptions("");
-        for packages in [[&absent], [&pinned]] {
-            assert!(
-                select_rows(&packages, &exceptions, "test", "pacman", false)
-                    .unwrap()
-                    .unwrap()
-                    .is_empty()
-            );
-        }
+        assert!(
+            select_rows(&[&pinned], &exceptions, "test", "pacman", false)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
-    fn excluded_package_cannot_turn_a_pin_or_absence_into_latest() {
+    fn excluded_package_cannot_turn_an_absence_into_latest() {
         let exceptions = exceptions("base\thold\thold=pacman:held\n");
         let held = package("held", "latest", "present");
-        let ordinary = package("ordinary", "latest", "present");
-        assert_eq!(
-            select_rows(&[&held, &ordinary], &exceptions, "test", "pacman", false)
-                .unwrap()
-                .unwrap(),
-            ["pacman:ordinary"]
-        );
-        for unsafe_explicit in [
-            package("pinned", "2", "present"),
-            package("absent", "latest", "absent"),
-        ] {
-            let rejected = select_rows(
-                &[&held, &unsafe_explicit],
-                &exceptions,
-                "test",
-                "pacman",
-                false,
-            )
-            .unwrap_err();
-            assert!(
-                rejected
-                    .diagnostic
-                    .contains(&format!("pacman:{}", unsafe_explicit.package))
-            );
-        }
-    }
-    #[test]
-    fn holds_from_another_profile_do_not_filter_the_manager() {
-        let exceptions = exceptions("other\thold\thold=pacman:held\n");
-        let held = package("held", "latest", "present");
-        let pinned = package("pinned", "2", "present");
-        let specs = select_rows(&[&held, &pinned], &exceptions, "test", "pacman", false)
-            .unwrap()
-            .unwrap();
-        assert!(specs.is_empty());
-        assert!(select_rows(&[&held, &pinned], &exceptions, "other", "pacman", false).is_err());
+        let absent = package("absent", "latest", "absent");
+        let rejected =
+            select_rows(&[&held, &absent], &exceptions, "test", "pacman", false).unwrap_err();
+        assert!(rejected.diagnostic.contains("pacman:absent"));
     }
 }

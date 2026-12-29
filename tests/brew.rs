@@ -26,6 +26,7 @@ case "$1" in
     --cellar) printf '%s/Cellar\n' "$FIXTURE" ;;
     --caskroom) printf '%s/Caskroom\n' "$FIXTURE" ;;
     list)
+        [ ! -f "$FIXTURE/broken" ] || exit 70
         if [ "$2" = --versions ]; then
             shift
             versions=1
@@ -452,6 +453,84 @@ fn new_brew_update_formula() {
         fixture.read("changes"),
         format!("brew-formula:{TOKEN}\tnot installed\t1\nbrew-formula:{TOKEN}\t1\t2\n")
     );
+}
+
+#[test]
+fn new_brew_update_untapped_formula() {
+    let fixture = Fixture::new();
+    let update = ["update-formula", "widget", "--install-only"];
+    if skipped(&fixture, &update, "widget") {
+        return;
+    }
+    let versions = "list --versions --formula widget\n";
+
+    status(&fixture.run(&update), 0);
+    assert_eq!(
+        fixture.read("calls"),
+        format!("{versions}install --formula widget\n{versions}")
+    );
+    assert_eq!(
+        fixture.read("changes"),
+        "brew-formula:widget\tnot installed\t1\n"
+    );
+
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 0);
+    assert_eq!(stdout(&output), "Already installed: widget\n");
+    assert_eq!(fixture.read("calls"), versions);
+
+    // A version Homebrew cannot name still needs `brew list` to answer.
+    fixture.write("version", "");
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 0);
+    assert_eq!(stdout(&output), "Already installed: widget\n");
+    assert_eq!(
+        fixture.read("calls"),
+        format!("{versions}list --formula widget\n")
+    );
+
+    fixture.write("broken", "");
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 1);
+    assert!(stderr(&output).contains("Homebrew could not inspect widget"));
+    assert!(!fixture.read("calls").contains("install "));
+}
+
+#[test]
+fn new_brew_update_tapped_formula() {
+    let fixture = Fixture::new();
+    let update = ["update-formula", TOKEN, "--install-only"];
+    if skipped(&fixture, &update, TOKEN) {
+        return;
+    }
+    let by_name = "--cellar\nlist --versions --formula widget\n";
+    let by_tap = format!("list --versions --formula {TOKEN}\n");
+
+    // Without a rack there is nothing to ask about by name alone.
+    status(&fixture.run(&update), 0);
+    assert!(
+        fixture
+            .read("calls")
+            .starts_with(&format!("--cellar\n{by_tap}list --formula widget\n"))
+    );
+
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 0);
+    assert_eq!(stdout(&output), format!("Already installed: {TOKEN}\n"));
+    assert_eq!(fixture.read("calls"), by_name);
+
+    // One keg from another tap is enough to need the qualified query and refuse.
+    fixture.formula_versions("fixture/tools", "1 2");
+    fixture.receipt(Path::new("Cellar/widget/1"), "fixture/other", "1");
+    fixture.remove("calls");
+    let output = fixture.run(&update);
+    status(&output, 1);
+    assert!(stderr(&output).contains("could not verify the installed tap"));
+    assert_eq!(fixture.read("calls"), format!("{by_name}{by_tap}"));
 }
 
 #[test]

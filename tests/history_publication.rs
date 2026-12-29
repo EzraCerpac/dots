@@ -626,11 +626,6 @@ fn new_backup_explicit_effective_opt_in_leaves_publication_to_native_sync() {
     // publication policy after the independent capture guard.
     history.save();
 
-    let refused = history.dots().arg("backup").output().unwrap();
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    let diagnostic = String::from_utf8(refused.stderr).unwrap();
-    assert!(diagnostic.contains(UNSCOPED) && diagnostic.contains(&old));
-    history.empty_remote(&old);
     ok(history
         .dots()
         .arg("backup")

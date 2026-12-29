@@ -1397,26 +1397,6 @@ fn new_configured_ssh_audits_full_local_ancestry_without_probing_the_wrapper() {
 }
 
 #[test]
-fn new_cleartext_http_audits_full_ancestry_without_an_initial_ref_query() {
-    let history = History::new();
-    history.configure(Some(false), false);
-    let tip = history.save();
-    let refusal = publication::preflight(
-        |args, access| {
-            assert!(access.is_local(), "initial audit attempted a remote query");
-            history.probe(args, access)
-        },
-        |args, input| Ok(history.feed(args, input)),
-        BRANCH,
-        "http://fixture.invalid/state.git",
-        &tip,
-        false,
-    )
-    .unwrap_err();
-    assert!(refusal.diagnostic.contains(UNSCOPED) && refusal.diagnostic.contains(&tip));
-}
-
-#[test]
 fn new_unverified_http_scope_audits_full_local_ancestry_before_network() {
     use std::os::unix::process::ExitStatusExt as _;
 

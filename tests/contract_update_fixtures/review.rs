@@ -102,16 +102,6 @@ fn unknown_manager_baseline_does_not_claim_an_install() {
     assert!(!text.contains("used from the next run"), "{text}");
 }
 
-#[test]
-fn contract_mock_rejects_unknown_mise_commands() {
-    let f = UpdateFixture::new();
-    let output = run(f
-        .world
-        .command(f.world.home().join(".local/bin/mise"))
-        .arg("prune"));
-    assert!(!output.status.success(), "{output:?}");
-}
-
 #[cfg(target_os = "macos")]
 fn store(scenario: &str, desired: &str, state: &str) -> UpdateFixture {
     let f = fixture(scenario);

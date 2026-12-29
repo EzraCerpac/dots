@@ -23,10 +23,13 @@ const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
 const GITHUB_API: &str = "https://api.github.com";
 const MAX_REDIRECTS: u32 = 10;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bytes per second that a download must average after its first minute.
+const MIN_DOWNLOAD_RATE: u64 = 32 * 1024;
 
 pub(super) struct Client {
     agent: Agent,
     token: Option<String>,
+    timeout: Duration,
 }
 
 #[derive(Deserialize)]
@@ -61,22 +64,29 @@ impl Client {
             .user_agent("dots")
             .build()
             .into();
-        Self { agent, token }
+        Self {
+            agent,
+            token,
+            timeout: REQUEST_TIMEOUT,
+        }
     }
 
     pub fn latest(&self, repo: &str, run: &Run<'_>) -> Result<(String, Release), Fail> {
         let response = self.lookup(repo, run)?;
-        let mut metadata = Vec::new();
-        response
-            .into_body()
-            .into_reader()
-            .take(MAX_METADATA + 1)
-            .read_to_end(&mut metadata)
-            .map_err(|err| {
-                failure(format!(
-                    "could not read GitHub release metadata for {repo}: {err}"
-                ))
-            })?;
+        let metadata = cancellable(run, move || {
+            let mut metadata = Vec::new();
+            response
+                .into_body()
+                .into_reader()
+                .take(MAX_METADATA + 1)
+                .read_to_end(&mut metadata)
+                .map(|_| metadata)
+        })?
+        .map_err(|err| {
+            failure(format!(
+                "could not read GitHub release metadata for {repo}: {err}"
+            ))
+        })?;
         check_cancellation(run)?;
         if metadata.len() as u64 > MAX_METADATA {
             return Err(failure(
@@ -106,16 +116,16 @@ impl Client {
         let started = Instant::now();
         for _ in 0..=MAX_REDIRECTS {
             check_cancellation(run)?;
-            let remaining = REQUEST_TIMEOUT.saturating_sub(started.elapsed());
+            let remaining = self.timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 break;
             }
-            let response = self
+            let request = self
                 .request(&url, "application/vnd.github+json")
                 .config()
                 .timeout_global(Some(remaining))
-                .build()
-                .call()
+                .build();
+            let response = cancellable(run, move || request.call())?
                 .map_err(|err| match err {
                     Error::StatusCode(404) => failure(format!(
                         "{repo} has no accessible stable GitHub release; source builds are not supported"
@@ -160,38 +170,47 @@ impl Client {
         };
 
         // Downloads can redirect to signed storage URLs. ureq removes Authorization.
-        let response = self
+        let request = self
             .request(&url, "application/octet-stream")
             .config()
             .max_redirects(MAX_REDIRECTS)
-            .build()
-            .call()
-            .map_err(|err| match err {
-                Error::StatusCode(status) => failure(format!(
-                    "GitHub release archive download failed (HTTP {status})"
-                )),
-                _ => failure("could not download the GitHub release archive"),
-            })?;
+            // A large asset can take longer than the timeout while data keeps
+            // arriving. The total limit only stops one that barely progresses.
+            .timeout_resolve(Some(self.timeout))
+            .timeout_connect(Some(self.timeout))
+            .timeout_per_read(Some(self.timeout))
+            .timeout_global(Some(
+                self.timeout + Duration::from_secs(asset.size / MIN_DOWNLOAD_RATE),
+            ))
+            .build();
+        let response = cancellable(run, move || request.call())?.map_err(|err| match err {
+            Error::StatusCode(status) => failure(format!(
+                "GitHub release archive download failed (HTTP {status})"
+            )),
+            _ => failure("could not download the GitHub release archive"),
+        })?;
         let mut reader = response.into_body().into_reader();
+        // The file has no name, so an abandoned download leaves nothing behind.
         let mut file = tempfile::tempfile().map_err(archive_io)?;
-        let mut buffer = [0; 64 * 1024];
-        let mut size = 0;
-        let mut digest = Sha256::new();
-        loop {
-            check_cancellation(run)?;
-            let count = reader.read(&mut buffer).map_err(archive_io)?;
-            if count == 0 {
-                break;
+        let (mut file, size, digest) = cancellable(run, move || {
+            let mut buffer = [0; 64 * 1024];
+            let mut size = 0;
+            let mut digest = Sha256::new();
+            loop {
+                let count = reader.read(&mut buffer).map_err(archive_io)?;
+                if count == 0 {
+                    return Ok((file, size, digest));
+                }
+                size += count as u64;
+                if size > MAX_ARCHIVE {
+                    return Err(failure(
+                        "release archive exceeds the 512 MiB inspection limit",
+                    ));
+                }
+                digest.update(&buffer[..count]);
+                file.write_all(&buffer[..count]).map_err(archive_io)?;
             }
-            size += count as u64;
-            if size > MAX_ARCHIVE {
-                return Err(failure(
-                    "release archive exceeds the 512 MiB inspection limit",
-                ));
-            }
-            digest.update(&buffer[..count]);
-            file.write_all(&buffer[..count]).map_err(archive_io)?;
-        }
+        })??;
         if size != asset.size {
             return Err(failure(
                 "GitHub release archive size differs from its metadata",
@@ -233,9 +252,20 @@ fn lookup_redirect(location: &str) -> Option<Uri> {
 
 fn check_cancellation(run: &Run<'_>) -> Result<(), Fail> {
     if run.cancelled() {
-        return Err(Fail::new(130, "GitHub release resolution interrupted"));
+        return Err(interrupted());
     }
     Ok(())
+}
+
+fn cancellable<T: Send + 'static>(
+    run: &Run<'_>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Fail> {
+    run.cancellable(work).ok_or_else(interrupted)
+}
+
+fn interrupted() -> Fail {
+    Fail::new(130, "GitHub release resolution interrupted")
 }
 
 fn archive_io(error: io::Error) -> Fail {
@@ -475,6 +505,10 @@ fn wildcard_version(name: &str, version: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::Sink;
+    use crate::supervisor::tests::{bounded_fixture, fixture_context};
+    use nix::libc;
+    use ureq::{SendBody, http::Request, middleware::MiddlewareNext};
 
     const MAC: Platform = Platform {
         os: "macos",
@@ -592,6 +626,130 @@ mod tests {
         ] {
             assert!(lookup_redirect(location).is_none(), "{location}");
         }
+    }
+
+    /// Interrupts the process, then never completes.
+    fn stall() -> ! {
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        loop {
+            std::thread::park();
+        }
+    }
+
+    struct StalledBody;
+
+    impl Read for StalledBody {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            stall()
+        }
+    }
+
+    #[test]
+    fn interrupt_ends_a_stalled_request_or_body_at_once() {
+        const TEST: &str =
+            "packages::github::release::tests::interrupt_ends_a_stalled_request_or_body_at_once";
+        const FLAG: &str = "DOTS_GITHUB_STALL_FIXTURE";
+        if let Some(path) = std::env::var_os(FLAG) {
+            let ctx = fixture_context(path.as_ref(), false);
+            let mut release = release(&["tool.zip"]);
+            let asset = &mut release.assets[0];
+            asset.browser_download_url =
+                "https://github.com/owner/tool/releases/download/v1/tool.zip".to_owned();
+            for stall_body in [false, true] {
+                let agent = Agent::config_builder()
+                    .middleware(move |_: Request<SendBody>, _: MiddlewareNext<'_>| {
+                        if !stall_body {
+                            stall()
+                        }
+                        Ok(Response::new(Body::builder().reader(StalledBody)))
+                    })
+                    .build()
+                    .into();
+                let client = Client {
+                    agent,
+                    token: None,
+                    timeout: REQUEST_TIMEOUT,
+                };
+                let run = Run::begin(&ctx, Sink::Unreported);
+                let lookup = client.latest("owner/tool", &run).err().unwrap();
+                assert_eq!(lookup.status, 130, "{}", lookup.diagnostic);
+                drop(run);
+                let run = Run::begin(&ctx, Sink::Unreported);
+                let download = client
+                    .download("owner/tool", &release.assets[0], &run)
+                    .unwrap_err();
+                assert_eq!(download.status, 130, "{}", download.diagnostic);
+            }
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let output = bounded_fixture(fixture.path(), FLAG, TEST);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fixture.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn download_allows_progress_but_rejects_dropped_and_stalled_connections() {
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        const CHUNK: usize = 64 * 1024;
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let agent = Agent::config_builder()
+            .middleware(
+                move |mut request: Request<SendBody>, next: MiddlewareNext<'_>| {
+                    *request.uri_mut() = format!("http://{address}/").parse().unwrap();
+                    next.handle(request)
+                },
+            )
+            .proxy(None)
+            .build()
+            .into();
+        let client = Client {
+            agent,
+            token: None,
+            timeout: TIMEOUT,
+        };
+        let mut release = release(&["tool.zip"]);
+        let asset = &mut release.assets[0];
+        asset.size = 6 * CHUNK as u64;
+        asset.browser_download_url =
+            "https://github.com/owner/tool/releases/download/v1/tool.zip".to_owned();
+
+        // Complete slowly, disconnect early, then leave a partial response open.
+        std::thread::spawn(move || {
+            for (chunks, stall) in [(6, false), (1, false), (1, true)] {
+                let (mut stream, _) = server.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    6 * CHUNK
+                )
+                .unwrap();
+                for _ in 0..chunks {
+                    std::thread::sleep(TIMEOUT / 4);
+                    stream.write_all(&[7; CHUNK]).unwrap();
+                }
+                if stall {
+                    std::thread::sleep(TIMEOUT * 3);
+                }
+            }
+        });
+
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = fixture_context(fixture.path(), false);
+        let run = Run::begin(&ctx, Sink::Unreported);
+        let started = Instant::now();
+        let file = client.download("owner/tool", &release.assets[0], &run);
+        assert!(started.elapsed() > TIMEOUT);
+        assert_eq!(file.unwrap().metadata().unwrap().len(), 6 * CHUNK as u64);
+        let dropped = client.download("owner/tool", &release.assets[0], &run);
+        assert_eq!(dropped.unwrap_err().status, 1);
+        let started = Instant::now();
+        let stalled = client.download("owner/tool", &release.assets[0], &run);
+        assert_eq!(stalled.unwrap_err().status, 1);
+        assert!(started.elapsed() < TIMEOUT * 3);
     }
 
     #[test]

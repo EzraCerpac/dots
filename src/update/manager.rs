@@ -117,7 +117,7 @@ pub(super) fn update(ctx: &Ctx, run: &Run<'_>, before: Direct) {
                 mise_command(run, &mise, ["ls", "--installed", "--json", &direct.tool]),
             )
             .ok()?;
-            let release = latest_release()?;
+            let release = latest_release(run)?;
             if release.cmp_precedence(&running).is_le()
                 || installed
                     .iter()
@@ -147,7 +147,7 @@ struct Installed {
     version: String,
 }
 
-fn latest_release() -> Option<Version> {
+fn latest_release(run: &Run<'_>) -> Option<Version> {
     // GitHub normally returns the release page in one redirect. Never follow
     // the redirect or send credentials to the web endpoint.
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -157,7 +157,9 @@ fn latest_release() -> Option<Version> {
         .user_agent("dots")
         .build()
         .into();
-    let response = agent.head(format!("{RELEASES}/latest")).call().ok()?;
+    let response = run
+        .cancellable(move || agent.head(format!("{RELEASES}/latest")).call())?
+        .ok()?;
     if !response.status().is_redirection() {
         return None;
     }

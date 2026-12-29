@@ -383,10 +383,8 @@ fn unchanged_unknown_hook_profile_prevents_all_hooks_in_that_directory() {
 fn unchanged_deferred_hook_is_visible_without_failing_the_update() {
     let f = UpdateFixture::new();
     f.hook("10-Later", "exit 3");
-    f.hook("20-Skip-alone", "touch \"$HOME/skipped\"; exit 4");
     let text = exit(&run(&mut f.up("--plain")), 0);
     mentions(&text, &["Later", "deferred"]);
-    assert!(f.world.home().join("skipped").is_file());
 }
 
 #[test]

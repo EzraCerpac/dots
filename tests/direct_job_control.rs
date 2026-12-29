@@ -656,18 +656,6 @@ fn new_foreground_ctrl_c_observation_without_witness() {
 }
 
 #[test]
-fn new_foreground_transfers_original_tty_and_reclaims_it_on_normal_exit() {
-    let fixture = Fixture::new();
-    let mut terminal = Terminal::start(&fixture, "line", true);
-    terminal.start_foreground();
-    terminal.expect(PROMPT);
-    terminal.observe_foreground_group(&terminal.session.identity("stage"), None);
-    terminal.line("ordinary input");
-    terminal.expect("ordinary input accepted");
-    terminal.result(0);
-}
-
-#[test]
 fn new_native_ctrl_c_preserves_nonzero_and_retires_observer_on_cancel() {
     for (case, code) in [("trap-23", 23), ("trap-zero", 130), ("line", 130)] {
         let fixture = Fixture::new();

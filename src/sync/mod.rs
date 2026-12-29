@@ -8,7 +8,7 @@ mod remote;
 mod snapshot;
 pub(crate) mod source;
 pub(crate) mod status;
-mod validation;
+pub(crate) mod validation;
 
 pub(crate) use remote::Rewrites;
 
@@ -699,7 +699,7 @@ fn synchronize(
         .confirm_capture(&git, &shared.dir, &approved, &local_tree)
         .or_note("Could not record the saved copy baseline", RERUN)?;
 
-    let Ok(mut heads) = remote::fetch(&git, run, &origin) else {
+    let Ok(mut heads) = remote::fetch_incoming(&git, run, &origin) else {
         return Err(Note::new(
             "origin is offline or its refs could not be fetched",
             "Check the repository and your Git credentials, then rerun dots sync.",

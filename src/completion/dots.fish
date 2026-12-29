@@ -1,4 +1,10 @@
-# Load with: dots completions fish | source
+# Load with: command dots completions fish | source
+
+# The program behind a mise shim, or empty. The shim starts mise on every Tab, so
+# skip it while PATH still selects the dots it selected when this was loaded.
+set -g __dots_direct @DIRECT@
+set -g __dots_launcher (test -n "$__dots_direct"; and command -s dots)
+
 function __dots_query
     set -l prior (commandline -opc)
     set -l token (commandline -ct)
@@ -7,7 +13,12 @@ function __dots_query
     # expand. Keep the raw prefix for that distinction, without expanding it.
     set -l source (commandline -pc | string collect)
 
-    command dots __complete fish "$argv[1]" "$source" $prior[2..-1] "$current" 2>/dev/null
+    set -l bin dots
+    if test -x "$__dots_direct"
+        set -l launcher (command -s dots)
+        test "$launcher" = "$__dots_launcher"; and set bin $__dots_direct
+    end
+    command $bin __complete fish "$argv[1]" "$source" $prior[2..-1] "$current" 2>/dev/null
 end
 
 function __dots_plain_file_token

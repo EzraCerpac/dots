@@ -793,6 +793,23 @@ fn unstable_filter_cannot_replace_an_edited_source() {
 
 #[test]
 fn cancellation_stops_a_directory_copy_between_leaves() {
+    // The real SIGINT below must not cancel other syncs in the test harness.
+    const CHILD: &str = "DOTS_TEST_COPY_CANCEL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let (world, _ctx) = git_fixture();
+        let output = isolated(world.path(), std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "sync::tests::cancellation_stops_a_directory_copy_between_leaves",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
     let (fixture, ctx) =
         shared_mise_fixture("[dotfiles]\n'~/tree' = { mode = 'copy', source = 'tree' }\n");
     let git = Git::new(&ctx, ctx.root.path());

@@ -127,6 +127,9 @@ pub(crate) fn terminal_text(value: &str) -> impl fmt::Display {
     fmt::from_fn(move |f| {
         use fmt::Write as _;
 
+        if value.bytes().all(|b| b.is_ascii() && !b.is_ascii_control()) {
+            return f.write_str(value);
+        }
         for ch in value.chars() {
             if needs_terminal_escape(ch) {
                 write!(f, "{}", ch.escape_default())?;

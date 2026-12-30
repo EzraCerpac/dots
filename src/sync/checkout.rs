@@ -2,16 +2,17 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirEntry, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nix::libc;
 use serde::{Deserialize, Serialize};
 
-use super::git::{Git, Tree, invalid, oid};
-use super::guard::{CStrName, Dir, Image, private_dir, replace_exact, write_private};
+use super::git::{Git, Tree, checked, invalid, oid, split};
+use super::guard::{CStrName, Dir, Flush, Image, private_dir, replace_exact, write_image};
 use super::snapshot::{changed, overlaps};
 
 const PENDING: &str = "dots-sync-pending";
@@ -249,8 +250,138 @@ fn removing_directory_is_safe(root: &Path, path: &Path, before: &Tree) -> io::Re
     Ok(true)
 }
 
-fn leaf_before(git: &Git<'_>, revision: &str, before: &Tree, path: &Path) -> io::Result<Image> {
-    if directory_in(before, path) {
+/// Paths handled between two shared checkouts.
+const GROUP: usize = 1024;
+
+/// Files that Git checked out together in a private directory.
+struct Batch {
+    paths: BTreeSet<PathBuf>,
+    files: Dir,
+    _work: tempfile::TempDir,
+}
+
+impl Batch {
+    /// Check out the regular files among `paths` at once, from `index` or from
+    /// an index of `revision`. Every path left out, and all of them when Git
+    /// or the private directory cannot do it, is read by itself instead.
+    /// A kill leaves the files behind, so `staging` is in the Git directory,
+    /// where no snapshot can pick them up.
+    fn prepare<'p>(
+        git: &Git<'_>,
+        staging: &Path,
+        revision: &str,
+        tree: &Tree,
+        paths: impl Iterator<Item = &'p PathBuf>,
+        index: Option<&Path>,
+    ) -> io::Result<Option<Self>> {
+        let paths = paths
+            .filter(|path| {
+                tree.get(*path)
+                    .is_some_and(|entry| matches!(entry.mode.as_str(), "100644" | "100755"))
+            })
+            .cloned()
+            .collect();
+        let batch = Self::checkout(git, staging, revision, paths, index);
+        git.check_cancelled()?;
+        Ok(batch.unwrap_or_default())
+    }
+
+    fn checkout(
+        git: &Git<'_>,
+        staging: &Path,
+        revision: &str,
+        mut paths: BTreeSet<PathBuf>,
+        index: Option<&Path>,
+    ) -> io::Result<Option<Self>> {
+        // Three processes here replace one for each path.
+        const WORTHWHILE: usize = 4;
+        if paths.len() < WORTHWHILE {
+            return Ok(None);
+        }
+        let work = private_dir(staging, "dots-sync-checkout-")?;
+        let list = |paths: &BTreeSet<PathBuf>| {
+            let names = paths.iter().map(|path| path.as_os_str().as_bytes());
+            let names: Vec<_> = names.flat_map(|name| [name, b"\0"]).collect();
+            let mut input = tempfile::tempfile_in(work.path())?;
+            input.write_all(&names.concat())?;
+            input.rewind()?;
+            Ok::<_, io::Error>(input.into())
+        };
+        let attributes = format!("--attr-source={revision}");
+        let output = checked(git.output_with_stdin(
+            [&attributes, "check-attr", "--all", "-z", "--stdin"],
+            list(&paths)?,
+        )?)?;
+        // One failing filter process would leave the rest of a batch unfiltered.
+        let mut rest = output.as_slice();
+        while !rest.is_empty() {
+            let (path, after) = split(rest, 0)?;
+            let (name, after) = split(after, 0)?;
+            (_, rest) = split(after, 0)?;
+            if name == b"filter" {
+                paths.remove(Path::new(OsStr::from_bytes(path)));
+            }
+        }
+        if paths.len() < WORTHWHILE {
+            return Ok(None);
+        }
+        let git = if let Some(index) = index {
+            git.indexed(index)
+        } else {
+            let git = git.indexed(&work.path().join("index"));
+            git.get(["-c", "core.splitIndex=false", "read-tree", revision])?;
+            git
+        };
+        let output = work.path().join("checkout");
+        fs::create_dir(&output)?;
+        let mut prefix = OsString::from("--prefix=");
+        prefix.push(&output);
+        prefix.push("/");
+        checked(git.output_with_stdin(
+            [
+                OsStr::new("--literal-pathspecs"),
+                attributes.as_ref(),
+                "checkout-index".as_ref(),
+                &prefix,
+                "-z".as_ref(),
+                "--stdin".as_ref(),
+            ],
+            list(&paths)?,
+        )?)?;
+        // Two names can be one file here, by case or by Unicode form.
+        let mut seen = BTreeSet::new();
+        for path in &paths {
+            let file = fs::symlink_metadata(output.join(path))?;
+            if !file.is_file() || !seen.insert(file.ino()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
+            paths,
+            files: Dir::open(&output)?,
+            _work: work,
+        }))
+    }
+
+    fn read(batch: Option<&Self>, path: &Path) -> io::Result<Option<Image>> {
+        batch
+            .filter(|batch| batch.paths.contains(path))
+            .map(|batch| batch.files.read_path(path))
+            .transpose()
+    }
+}
+
+fn leaf_before(
+    git: &Git<'_>,
+    revision: &str,
+    before: &Tree,
+    path: &Path,
+    batch: Option<&Batch>,
+) -> io::Result<Image> {
+    if let Some(Image::Regular { bytes, .. }) = Batch::read(batch, path)? {
+        // The mode comes from Git, whatever the umask.
+        Image::from_blob(&before[path], bytes)
+    } else if directory_in(before, path) {
         Ok(Image::Directory)
     } else {
         Image::checkout(git, revision, path, before.get(path))
@@ -259,41 +390,47 @@ fn leaf_before(git: &Git<'_>, revision: &str, before: &Tree, path: &Path) -> io:
 
 pub(super) fn preflight(
     git: &Git<'_>,
+    staging: &Path,
     revision: &str,
     before: &Tree,
     after: &Tree,
 ) -> io::Result<Vec<Blocked>> {
     let anchored = Dir::open(git.root())?;
     let mut blocked = Vec::new();
-    for path in changed(before, after) {
-        let expected = leaf_before(git, revision, before, &path)?;
+    let paths = changed(before, after);
+    let mut batch = None;
+    for (position, path) in paths.iter().enumerate() {
+        if position % GROUP == 0 {
+            let group = paths[position..].iter().take(GROUP);
+            batch = Batch::prepare(git, staging, revision, before, group, None)?;
+        }
+        let expected = leaf_before(git, revision, before, path, batch.as_ref())?;
         // A tracked parent due for deletion currently hides this path.
-        if has_leaf_parent(before, &path) {
+        if has_leaf_parent(before, path) {
             continue;
         }
-        let safe = match anchored.read_path(&path) {
+        let safe = match anchored.read_path(path) {
             Ok(actual) if actual.git_eq(&expected) => {
-                actual != Image::Directory || removing_directory_is_safe(git.root(), &path, before)?
+                actual != Image::Directory || removing_directory_is_safe(git.root(), path, before)?
             }
             Ok(_) if expected == Image::Absent => {
                 let folded = |a: &Path, b: &Path| {
-                    use std::os::unix::ffi::OsStrExt;
                     a.as_os_str()
                         .as_bytes()
                         .eq_ignore_ascii_case(b.as_os_str().as_bytes())
                 };
                 before
                     .keys()
-                    .filter(|old| !after.contains_key(*old) && folded(old, &path))
+                    .filter(|old| !after.contains_key(*old) && folded(old, path))
                     .any(|old| {
-                        fingerprints_match(&git.root().join(old), &git.root().join(&path))
+                        fingerprints_match(&git.root().join(old), &git.root().join(path))
                             .unwrap_or(false)
                     })
             }
             _ => false,
         };
         if !safe {
-            blocked.push(Blocked(path));
+            blocked.push(Blocked(path.clone()));
         }
     }
     Ok(blocked)
@@ -346,9 +483,15 @@ pub(super) fn begin(
         let from = git.tree(before)?;
         let to = git.tree(after)?;
         let live = Dir::open(git.root())?;
-        for item in &mutations(&from, &to) {
+        let items = mutations(&from, &to);
+        let mut batch = None;
+        for (position, item) in items.iter().enumerate() {
+            if position % GROUP == 0 {
+                let group = items[position..].iter().take(GROUP);
+                batch = Batch::prepare(git, git_dir, before, &from, group, None)?;
+            }
             if from.contains_key(item) {
-                let expected = leaf_before(git, before, &from, item)?;
+                let expected = leaf_before(git, before, &from, item, batch.as_ref())?;
                 let observed = live.read_path(item)?;
                 if !observed.git_eq(&expected) {
                     return Err(invalid(
@@ -375,13 +518,17 @@ pub(super) fn begin(
 }
 
 fn write_synced(path: PathBuf, bytes: &[u8]) -> io::Result<()> {
+    write_flushed(path, bytes, Flush::Full)
+}
+
+fn write_flushed(path: PathBuf, bytes: &[u8], flush: Flush) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    flush.sync(&file)
 }
 
 fn mutations(before: &Tree, after: &Tree) -> Vec<PathBuf> {
@@ -397,25 +544,30 @@ fn prepare_leaf(
     path: &Path,
     before: &Image,
     name: &Path,
+    batch: Option<&Batch>,
 ) -> io::Result<Image> {
     // Let Git perform checkout filters in a private directory. Publishing
     // their result still requires the journal's guarded compare and move.
     let work = private_dir(pending, "filter-")?;
-    let output = work.path().join("checkout");
-    fs::create_dir(&output)?;
-    let mut prefix = OsString::from("--prefix=");
-    prefix.push(&output);
-    prefix.push("/");
-    let attributes = format!("--attr-source={revision}");
-    git.indexed(&pending.join("index.after")).get([
-        OsStr::new("--literal-pathspecs"),
-        attributes.as_ref(),
-        "checkout-index".as_ref(),
-        &prefix,
-        "--".as_ref(),
-        path.as_os_str(),
-    ])?;
-    let mut image = Dir::open(&output)?.read_path(path)?;
+    let mut image = if let Some(image) = Batch::read(batch, path)? {
+        image
+    } else {
+        let output = work.path().join("checkout");
+        fs::create_dir(&output)?;
+        let mut prefix = OsString::from("--prefix=");
+        prefix.push(&output);
+        prefix.push("/");
+        let attributes = format!("--attr-source={revision}");
+        git.indexed(&pending.join("index.after")).get([
+            OsStr::new("--literal-pathspecs"),
+            attributes.as_ref(),
+            "checkout-index".as_ref(),
+            &prefix,
+            "--".as_ref(),
+            path.as_os_str(),
+        ])?;
+        Dir::open(&output)?.read_path(path)?
+    };
     if let (Image::Regular { mode, .. }, Image::Regular { mode: old, .. }) = (&mut image, before) {
         *mode = (old & !0o111) | (*mode & 0o111);
     }
@@ -423,9 +575,9 @@ fn prepare_leaf(
         return Err(invalid("Git did not produce a checkout leaf"));
     }
     let staged = work.path().join("prepared");
-    write_private(&staged, &image)?;
+    write_image(&staged, &image, Some(Flush::Ordered))?;
     fs::rename(staged, pending.join(name))?;
-    File::open(pending)?.sync_all()?;
+    Flush::Ordered.sync(&File::open(pending)?)?;
     Ok(image)
 }
 
@@ -531,18 +683,33 @@ fn apply(
         return Err(invalid("Git index changed while sync was running"));
     }
     super::verify_dev(git, &head)?;
+    let journal = File::open(pending)?;
     if !pending.join("started").exists() {
         write_synced(pending.join("started"), b"verified index\n")?;
-        File::open(pending)?.sync_all()?;
+        journal.sync_all()?;
     }
     let old = git.tree(&plan.before)?;
     let new = git.tree(&plan.after)?;
     let mut paths = Vec::new();
     if plan.checkout && !index_contains_after {
-        let root = Dir::open(git.root())?;
-        let stage = Dir::open(pending)?;
-        for (position, item) in mutations(&old, &new).into_iter().enumerate() {
-            let marker = pending.join(format!("done-{position}"));
+        // Order the steps on the shared device, then drain the drive cache
+        // before installing the index. On failure, finish attempts the drain.
+        let root = Dir::open(git.root())?.ordered();
+        let stage = Dir::open(pending)?.ordered();
+        let done = |position| pending.join(format!("done-{position}"));
+        let items = mutations(&old, &new);
+        let (mut previous, mut incoming) = (None, None);
+        for (position, item) in items.iter().enumerate() {
+            if position % GROUP == 0 {
+                let end = items.len().min(position + GROUP);
+                let open = |at: &usize| !done(*at).is_file();
+                let group = || (position..end).filter(open).map(|at| &items[at]);
+                previous = Batch::prepare(git, directory, &plan.before, &old, group(), None)?;
+                incoming =
+                    Batch::prepare(git, directory, &plan.after, &new, group(), Some(&staged))?;
+            }
+            let item = item.clone();
+            let marker = done(position);
             if marker.is_file() {
                 paths.push(item);
                 continue;
@@ -551,7 +718,7 @@ fn apply(
                 return Err(io::ErrorKind::Interrupted.into());
             }
             progress.path = Some(item.clone());
-            let mut expected = leaf_before(git, &plan.before, &old, &item)?;
+            let mut expected = leaf_before(git, &plan.before, &old, &item, previous.as_ref())?;
             if let (Image::Regular { mode, .. }, Some(observed)) =
                 (&mut expected, plan.modes.get(&item))
             {
@@ -560,7 +727,15 @@ fn apply(
             let new_name = PathBuf::from(format!("new-{position}"));
             let mut replacement = stage.read_path(&new_name)?;
             if replacement == Image::Absent && new.contains_key(&item) {
-                replacement = prepare_leaf(git, pending, &plan.after, &item, &expected, &new_name)?;
+                replacement = prepare_leaf(
+                    git,
+                    pending,
+                    &plan.after,
+                    &item,
+                    &expected,
+                    &new_name,
+                    incoming.as_ref(),
+                )?;
             }
 
             let old_name = format!("old-{position}");
@@ -590,10 +765,16 @@ fn apply(
                 &replacement,
                 directory,
             )?;
-            write_synced(marker, b"applied\n")?;
+            write_flushed(marker, b"applied\n", Flush::Ordered)?;
+            // Recovery trusts the name, so order its directory entry too.
+            // A later local deletion must not reach disk ahead of that name.
+            #[cfg(target_os = "macos")]
+            Flush::Ordered.sync(&journal)?;
             progress.path = None;
             paths.push(item);
         }
+        // Also cover a restart that found all markers already present.
+        journal.sync_all()?;
     } else {
         paths = changed(&old, &new);
     }
@@ -604,16 +785,15 @@ fn apply(
     if cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    if !index_contains_after {
-        if let Err(error) = write_index(&staged, directory) {
-            if !plan.checkout {
-                release_index(directory, pending)?;
-                retire_pending(directory, pending, progress)?;
-            }
-            return Err(error);
+    if !index_contains_after && let Err(error) = write_index(&staged, directory) {
+        if !plan.checkout {
+            release_index(directory, pending)?;
+            retire_pending(directory, pending, progress)?;
         }
-        File::open(directory)?.sync_all()?;
+        return Err(error);
     }
+    // The last run may have died between the index rename and this flush.
+    File::open(directory)?.sync_all()?;
     let update = (|| {
         super::verify_dev(git, &head)?;
         if head != plan.after {
@@ -646,7 +826,7 @@ fn apply(
         return Err(error);
     }
     write_synced(pending.join("finished"), b"installed index and dev\n")?;
-    File::open(pending)?.sync_all()?;
+    journal.sync_all()?;
     release_index(directory, pending)?;
     File::open(directory)?.sync_all()?;
     Ok(Installed {
@@ -839,6 +1019,9 @@ pub(super) fn finish(
     match installed {
         Ok(installed) => Ok(Some((installed, progress.backups))),
         Err(_) => {
+            // Report only what has reached the disk. The checkout and its
+            // journal exchange hard links, so they share this device.
+            let _ = File::open(directory).and_then(|directory| directory.sync_all());
             if has_pending(directory) {
                 progress.backups = recovery_paths(&pending);
             }
@@ -963,6 +1146,7 @@ mod tests {
         assert!(
             preflight(
                 &git,
+                &git.root().join(".git"),
                 &before,
                 &git.tree(&before).unwrap(),
                 &git.tree(&after).unwrap(),
@@ -1210,6 +1394,327 @@ mod tests {
         fs::write(&note, b"keep").unwrap();
         assert!(clean_retired(&retired).is_err());
         assert_eq!(fs::read(note).unwrap(), b"keep");
+    }
+
+    /// A PATH on which `git` runs this shell script instead.
+    fn git_shim(world: &Path, ctx: &crate::Ctx, script: &str) -> OsString {
+        let path = ctx.env.get("PATH").unwrap();
+        let real = std::env::split_paths(path)
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+            .unwrap();
+        let bin = world.join("shim");
+        fs::create_dir(&bin).unwrap();
+        let script = format!("#!/bin/sh\ngit='{}'\n{script}\n", real.display());
+        fs::write(bin.join("git"), script).unwrap();
+        fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(path))).unwrap()
+    }
+
+    /// A checkout of `before` whose dev is about to move to `after`.
+    fn pending_checkout(git: &Git<'_>, before: &str, after: &str) -> PathBuf {
+        git.get(["reset", "--quiet", "--hard", before]).unwrap();
+        let dir = git.root().join(".git");
+        begin(
+            git,
+            &dir,
+            &index_snapshot(&dir).unwrap(),
+            before,
+            after,
+            true,
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn incoming_files_do_not_add_git_processes_or_full_flushes() {
+        use crate::sync::guard::FULL_FLUSHES;
+        use crate::sync::tests::{fixture_commit, git_fixture};
+        let (world, mut ctx) = git_fixture();
+        let log = world.path().join("calls");
+        let count = format!("echo >> '{}'\nexec \"$git\" \"$@\"", log.display());
+        let path = git_shim(world.path(), &ctx, &count);
+        ctx.env.vars.insert("PATH".into(), path);
+        let git = Git::new(&ctx, ctx.root.path());
+        let root = git.root();
+        // An attribute on every file must not send them all down the slow path.
+        fs::write(root.join(".gitattributes"), "* text=auto\n").unwrap();
+
+        let cost = |files: usize| {
+            let name = |kind: &str, file| root.join(format!("{files}-{kind}-{file}"));
+            for file in 0..files {
+                fs::write(name("edited", file), "old\n").unwrap();
+                fs::write(name("deleted", file), "old\n").unwrap();
+            }
+            git.get(["add", "-A"]).unwrap();
+            let before = fixture_commit(&git, "before");
+            for file in 0..files {
+                fs::write(name("edited", file), "new\n").unwrap();
+                fs::write(name("added", file), "new\n").unwrap();
+                fs::remove_file(name("deleted", file)).unwrap();
+            }
+            git.get(["add", "-A"]).unwrap();
+            let after = fixture_commit(&git, "after");
+            git.get(["reset", "--quiet", "--hard", &before]).unwrap();
+            let (from, to) = (git.tree(&before).unwrap(), git.tree(&after).unwrap());
+            fs::write(&log, "").unwrap();
+            FULL_FLUSHES.set(0);
+            let dir = root.join(".git");
+            assert!(
+                preflight(&git, &dir, &before, &from, &to)
+                    .unwrap()
+                    .is_empty()
+            );
+            let index = index_snapshot(&dir).unwrap();
+            begin(&git, &dir, &index, &before, &after, true).unwrap();
+            finish(&git, &dir, || false).unwrap().unwrap();
+            let cost = (fs::read(&log).unwrap().len(), FULL_FLUSHES.get());
+            for file in 0..files {
+                assert_eq!(fs::read(name("edited", file)).unwrap(), b"new\n");
+                assert_eq!(fs::read(name("added", file)).unwrap(), b"new\n");
+                assert!(!name("deleted", file).exists());
+            }
+            cost
+        };
+        let few = cost(4);
+        assert!(few.0 > 0 && few.1 > 0);
+        assert_eq!(cost(12), few);
+    }
+
+    #[test]
+    fn shared_checkout_reads_what_single_checkouts_read() {
+        use crate::sync::tests::{fixture_commit, git_fixture};
+        let (_world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        git.get(["config", "filter.up.smudge", "tr a-z A-Z"])
+            .unwrap();
+        let commit = |files: &[(&str, &str)]| {
+            let mut rows = Vec::new();
+            for (path, text) in files {
+                let mut input = tempfile::tempfile().unwrap();
+                input.write_all(text.as_bytes()).unwrap();
+                input.rewind().unwrap();
+                let args = ["hash-object", "-w", "--stdin"];
+                let blob = checked(git.output_with_stdin(args, input.into()).unwrap()).unwrap();
+                let blob = oid(blob.trim_ascii()).unwrap();
+                rows.extend_from_slice(format!("100644 {blob}\t{path}\0").as_bytes());
+            }
+            git.update_index(&rows).unwrap();
+            fixture_commit(&git, "files")
+        };
+        let compare = |revision: &str| {
+            let tree = git.tree(revision).unwrap();
+            let batch = Batch::prepare(
+                &git,
+                &git.root().join(".git"),
+                revision,
+                &tree,
+                tree.keys(),
+                None,
+            )
+            .unwrap();
+            for (path, entry) in &tree {
+                assert_eq!(
+                    leaf_before(&git, revision, &tree, path, batch.as_ref()).unwrap(),
+                    Image::checkout(&git, revision, path, Some(entry)).unwrap(),
+                    "{path:?}"
+                );
+            }
+            tree.len() - batch.map_or(0, |batch| batch.paths.len())
+        };
+        let mut files = vec![
+            (
+                ".gitattributes",
+                "*.up filter=up\n*.crlf text eol=crlf\n*.id ident\n",
+            ),
+            ("a.up", "one\n"),
+            ("b.crlf", "two\n"),
+            ("c.id", "$Id$\n"),
+            (" d*", "three\n"),
+            ("e\nf", ""),
+        ];
+        let single = compare(&commit(&files));
+        assert_eq!(single, 1, "only the filtered file is read by itself");
+        // Both names are one file where the temporary directory folds case.
+        files.extend([("name", "lower\n"), ("NAME", "upper\n")]);
+        compare(&commit(&files));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn one_failed_barrier_stops_the_checkout_before_the_next_step() {
+        use crate::sync::guard::FAIL_BARRIER;
+        use crate::sync::tests::{fixture_commit, git_fixture};
+        let (_world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        let file = git.root().join("file");
+        let commit = |text: &str| {
+            fs::write(&file, text).unwrap();
+            git.get(["add", "-A"]).unwrap();
+            fixture_commit(&git, text)
+        };
+        let before = commit("original");
+        let after = commit("incoming");
+        // Staged file, its name, the moved original (journal, then checkout),
+        // the published file, the marker, and its directory entry.
+        for step in 0..7 {
+            let dir = pending_checkout(&git, &before, &after);
+            let pending = dir.join(PENDING);
+            FAIL_BARRIER.set(Some(step));
+            let stopped = finish(&git, &dir, || false).err();
+            let stopped = stopped.unwrap_or_else(|| panic!("step {step} hid the error"));
+            assert_eq!(FAIL_BARRIER.get(), None);
+            assert_eq!(stopped.path.as_deref(), Some(Path::new("file")));
+            assert_eq!(git.id(["rev-parse", "HEAD"]).unwrap(), before);
+            assert_eq!(
+                index_snapshot(&dir).unwrap(),
+                fs::read(pending.join("index.before")).unwrap()
+            );
+            assert_eq!(pending.join("new-0").exists(), step > 0, "step {step}");
+            let marked = pending.join("done-0").exists();
+            assert_eq!(marked, step >= 5, "step {step}");
+            let kept = fs::read(pending.join("old-0")).or_else(|_| fs::read(&file));
+            assert_eq!(kept.unwrap(), b"original", "step {step}");
+            if step < 4 {
+                assert_ne!(fs::read(&file).ok().as_deref(), Some(&b"incoming"[..]));
+            }
+
+            if marked {
+                fs::remove_file(&file).unwrap();
+            }
+            assert!(finish(&git, &dir, || false).unwrap().is_some());
+            if marked {
+                assert!(!file.exists(), "replayed a completed path at step {step}");
+            } else {
+                assert_eq!(fs::read(&file).unwrap(), b"incoming");
+            }
+            assert_eq!(git.id(["rev-parse", "HEAD"]).unwrap(), after);
+        }
+        FAIL_BARRIER.set(Some(7));
+        let dir = pending_checkout(&git, &before, &after);
+        assert!(finish(&git, &dir, || false).is_ok());
+        assert_eq!(FAIL_BARRIER.take(), Some(0), "every barrier was covered");
+    }
+
+    #[test]
+    fn a_kill_leaves_no_batch_file_for_the_next_snapshot() {
+        use crate::sync::snapshot::Scratch;
+        use crate::sync::tests::{fixture_commit, git_fixture};
+        use std::os::unix::process::ExitStatusExt as _;
+        const CHILD: &str = "DOTS_TEST_KILLED_CHECKOUT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let env = crate::Env::current().unwrap();
+            let ctx = crate::Ctx {
+                root: crate::config::Root::resolve(&env).unwrap(),
+                env,
+                flags: crate::Flags::default(),
+            };
+            let git = Git::new(&ctx, Path::new(&root));
+            let _ = finish(&git, &git.root().join(".git"), || false);
+            return;
+        }
+        let (world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        let commit = |label: &str| {
+            for name in ["a", "b", "c", "d"] {
+                fs::write(git.root().join(name), label).unwrap();
+            }
+            git.get(["add", "-A"]).unwrap();
+            fixture_commit(&git, label)
+        };
+        let before = commit("original");
+        let after = commit("incoming");
+        let dir = pending_checkout(&git, &before, &after);
+        // The first shared checkout kills its parent once the files exist.
+        let path = git_shim(
+            world.path(),
+            &ctx,
+            "\"$git\" \"$@\" || exit\ncase \" $* \" in *\" checkout-index \"*) kill -9 $PPID;; esac",
+        );
+        let temporary = git.root().join("temporary");
+        fs::create_dir(&temporary).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .envs(&ctx.env.vars)
+            .env("PATH", path)
+            .env("TMPDIR", &temporary)
+            .env(CHILD, git.root())
+            .current_dir(git.root())
+            .args([
+                "--exact",
+                "sync::checkout::tests::a_kill_leaves_no_batch_file_for_the_next_snapshot",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{output:?}");
+        let left = fs::read_dir(&dir).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            name.as_bytes().starts_with(b"dots-sync-checkout-")
+        });
+        assert!(left, "the kill came while the batch existed");
+
+        let scratch = Scratch::new(&git, &dir).unwrap();
+        let pin = format!("temporary/{}", crate::config_commands::PIN_PREFIX);
+        let captured = |base: &str| {
+            let mut tree = git.tree(&scratch.capture(base).unwrap()).unwrap();
+            // The process also pins its own executable in TMPDIR.
+            tree.retain(|path, _| !path.to_string_lossy().starts_with(&pin));
+            tree
+        };
+        assert_eq!(captured(&before), git.tree(&before).unwrap());
+        assert!(finish(&git, &dir, || false).unwrap().is_some());
+        assert_eq!(captured(&after), git.tree(&after).unwrap());
+    }
+
+    #[test]
+    fn batch_rechecks_each_edit_and_resumes_past_later_local_work() {
+        use crate::sync::tests::{fixture_commit, git_fixture};
+        let (_world, ctx) = git_fixture();
+        let git = Git::new(&ctx, ctx.root.path());
+        let files = ["a", "b", "c", "d", "e", "f", "g"].map(|name| git.root().join(name));
+        let commit = |label: &str| {
+            for path in &files {
+                fs::write(path, label).unwrap();
+            }
+            git.get(["add", "-A"]).unwrap();
+            fixture_commit(&git, label)
+        };
+        let before = commit("original");
+        let after = commit("incoming");
+        let dir = pending_checkout(&git, &before, &after);
+        let pending = dir.join(PENDING);
+        let index = index_snapshot(&dir).unwrap();
+        let stopped = finish(&git, &dir, || {
+            if pending.join("done-1").is_file() {
+                fs::write(&files[2], "competing").unwrap();
+            }
+            false
+        })
+        .err()
+        .expect("the third path changed after the shared checkout");
+        assert_eq!(stopped.path.as_deref(), Some(Path::new("c")));
+        assert_eq!(fs::read(&files[2]).unwrap(), b"competing");
+        assert_eq!(fs::read(pending.join("old-1")).unwrap(), b"original");
+        assert!(!pending.join("done-2").exists());
+        assert_eq!(index_snapshot(&dir).unwrap(), index);
+        assert_eq!(git.id(["rev-parse", "HEAD"]).unwrap(), before);
+
+        fs::write(&files[0], "later edit").unwrap();
+        fs::remove_file(&files[1]).unwrap();
+        fs::write(&files[2], "original").unwrap();
+        let (installed, backups) = finish(&git, &dir, || false).unwrap().unwrap();
+        assert_eq!(installed.after, after);
+        assert_eq!(backups.len(), files.len());
+        for path in &backups {
+            assert_eq!(fs::read(path).unwrap(), b"original");
+        }
+        assert_eq!(fs::read(&files[0]).unwrap(), b"later edit");
+        assert!(!files[1].exists());
+        for path in &files[2..] {
+            assert_eq!(fs::read(path).unwrap(), b"incoming");
+        }
+        assert!(!has_pending(&dir));
     }
 
     #[test]
@@ -1548,6 +2053,7 @@ mod tests {
         assert!(
             preflight(
                 &git,
+                &git.root().join(".git"),
                 &before,
                 &git.tree(&before).unwrap(),
                 &git.tree(&after).unwrap()

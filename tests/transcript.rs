@@ -252,7 +252,7 @@ fn new_terminal_controls_in_metadata_are_visible_text() {
     stage.changes.push(report::Change {
         item: "driver\nLabel".into(),
         before: "1\t2".into(),
-        after: "3\x07".into(),
+        after: "3~\x7f".into(),
     });
     let issue = &mut stage.issues[0];
     issue.diagnostic = "bad\u{009b}2J".into();
@@ -270,7 +270,7 @@ fn new_terminal_controls_in_metadata_are_visible_text() {
     for expected in [
         "==> Café\\r\\u{1b}[2J\\u{202e} (alongside)",
         "Café\\r\\u{1b}[2J\\u{202e} (alongside): deferred",
-        "updated  driver\\nLabel  1\\t2 → 3\\u{7}",
+        "updated  driver\\nLabel  1\\t2 → 3~\\u{7f}",
         "bad\\u{9b}2J",
         "Next: try\\u{2028}again",
         "    | one\\rupdated\n    | two\\u{1b}]0;name\\u{7}",

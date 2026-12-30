@@ -579,7 +579,7 @@ fn synchronize(
         checkout::previous_index_base(&git, &before, &base, &staged).or_note(INDEX, GIT)?
     {
         // A previous base is returned only when its tree matches the index exactly.
-        let blocked = checkout::preflight(&git, &previous, &staged, &base)
+        let blocked = checkout::preflight(&git, scratch.dir.path(), &previous, &staged, &base)
             .or_note("Could not reconcile a ref-only update of dev", GIT)?;
         if !blocked.is_empty() {
             for checkout::Blocked(path) in blocked {
@@ -779,8 +779,14 @@ fn synchronize(
             ));
         }
 
-        let blocked = checkout::preflight(&scratch.git, &approved, &local_tree, &merged_tree)
-            .or_note("Could not verify incoming checkout paths", RERUN)?;
+        let blocked = checkout::preflight(
+            &scratch.git,
+            scratch.dir.path(),
+            &approved,
+            &local_tree,
+            &merged_tree,
+        )
+        .or_note("Could not verify incoming checkout paths", RERUN)?;
         let published_tree = match heads.dev() {
             Some(head) => git
                 .tree_reusing(head, &merged, &merged_tree)

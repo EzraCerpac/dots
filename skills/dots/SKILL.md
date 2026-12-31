@@ -32,18 +32,19 @@ dots --verbose reports up       # recent updates, change counts and next actions
 dots mise bootstrap plan        # mise's bootstrap plan for this machine
 dots sync --last                # the latest sync receipt, without network or mise
 dots up --last                  # the last dots up report
+dots auto-update                # whether dots up runs daily, and when
 dots up --dry-run               # edits, unpushed commits, declarations and selected hooks, offline
 dots remove --dry-run TARGET    # what removing TARGET would do
 ```
 
 The next group changes the machine, the configuration or a remote repository.
 Run one only when the user has asked for that action; otherwise, tell the user which command to run:
-`dots up`, `dots sync`, `dots add`, `dots remove`, `dots init`, `dots bootstrap`, `dots remote`, `dots backup`, `dots restore`, `dots profile --profile PROFILE --machine-id ID`, `dots exceptions`, `dots retire-dotfiles`, `dots enroll-history`.
+`dots up`, `dots auto-update HH:MM` or `off`, `dots sync`, `dots add`, `dots remove`, `dots init`, `dots bootstrap`, `dots remote`, `dots backup`, `dots restore`, `dots profile --profile PROFILE --machine-id ID`, `dots exceptions`, `dots retire-dotfiles`, `dots enroll-history`.
 `dots mise ARGS...` and configuration commands do whatever they run; `dots mise bootstrap dotfiles apply TARGET`, for example, writes that target.
 
 When the configuration is shared, `dots sync`, and the sync stage of `dots up`, push eligible edits to `dev` after the secret scan, validation and remote checks all pass.
 Incoming changes to the checkout, and dotfile application, wait until the remote has confirmed `dev`.
-Do not run them while someone else has uncommitted edits there, and do not leave half-finished edits there yourself.
+Do not run them while someone else has uncommitted edits there, and do not leave half-finished edits there yourself: a daily scheduled `dots up` may share them at any time.
 
 ## Profiles
 

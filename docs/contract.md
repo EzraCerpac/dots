@@ -82,7 +82,7 @@ mise runs as a child rooted in the configuration, with `MISE_CONFIG_DIR` set to 
 | `encrypted/bootstrap.PROFILE.json.age` | The encrypted bootstrap bundle for that profile | yes |
 | `tests/run` | Tests that belong to the configuration | yes |
 | `miserc.toml` | The selector of this machine's mise environment, mode 0600 | no |
-| `config.local.toml` | The profile, machine ID, history settings and identity settings of this machine, mode 0600 | no |
+| `config.local.toml` | The profile, machine ID, history settings, identity settings and update schedule of this machine, mode 0600 | no |
 | `mise.lock`, `mise.*.lock`, `locks/`, `.setup-state/` | Per-machine files written by mise and by older setups | no |
 | `conf.d/00-dots-manager.toml` | The fallback declaration of `dots`, written by `dots init` or, after `--from` adoption, by the installer, only when no configuration file declares it: `latest`, or the exact version requested with `--version` or `DOTS_VERSION`; mise gives `config.toml` precedence over it | no |
 
@@ -194,7 +194,10 @@ The steps then run in this order:
    or at the exact version that `DOTS_VERSION` names, as the installer sets it from `--version`.
    It refuses when Git tracks that path, adds it to the checkout's Git exclusions unless Git already ignores it, and leaves `config.toml` and every other shared file unchanged.
 
-`init` exits 0 when every step it attempted succeeded, leaving aside the optional remote step.
+9. **Automatic updates.** **New after 0.6.2.** `init` offers to schedule a daily `dots up`, as [`dots auto-update`](#dots-auto-update-hhmmoff) describes.
+   It skips this step when `DIR` is not the root `dots` would select, when a configuration file already declares the job, or when the answer was no before.
+
+`init` exits 0 when every step it attempted succeeded, leaving aside the optional remote step and automatic updates.
 
 The seed commit:
 
@@ -325,6 +328,8 @@ A read-only command never installs a tool.
 | `dots up [--mas]`, `dots update` | M, C, (R: pushes `dev` when shared), (D: hooks and recipes), report | [`dots up`](#dots-up) |
 | `dots up --dry-run [--mas]`, `dots update --dry-run [--mas]` | R/O | Preview the update from local files |
 | `dots up --last` | R/O | **Changed from 0.4.0:** prints the most recent `dots up` report and exits with the status recorded in it |
+| `dots auto-update` | R/O | **New after 0.6.2.** Prints whether a daily `dots up` is scheduled, and when |
+| `dots auto-update HH:MM\|off` | M (one launchd agent or systemd user timer), C (`config.local.toml`) | **New after 0.6.2.** [`dots auto-update`](#dots-auto-update-hhmmoff) |
 | `dots sync [--strict]` | C, M, (R: pushes `dev` when shared), report | [`dots sync`](#dots-sync) |
 | `dots test [ARGS...]` | D, report | Runs `tests/run` |
 | `dots add [SELECTOR] [--asset GLOB] SOFTWARE...` | M, C, report | Installs the software, then records it |
@@ -357,6 +362,7 @@ A read-only command never installs a tool.
 When a configuration command shares a name with a built-in, the built-in wins.
 **Changed from 0.3.5:** `root`, `profile`, `mise`, `retire-dotfiles`, `exceptions`, `enroll-history`, `install-release-app` and `brew` are new built-in names, so a configuration command by any of these names can no longer be reached.
 **Changed in 0.4.0:** `completions` is a built-in name, with the same consequence.
+**New after 0.6.2:** `auto-update` is a built-in name, with the same consequence.
 **Changed from 0.4.0:** `menu`, `publish`, `plan` and `apply` are no longer built-in names, and no alias is reserved for them.
 An executable configuration command with one of these names runs and completes under the ordinary rules of [Configuration commands](#configuration-commands).
 Without one, `dots menu`, `dots publish`, `dots plan` or `dots apply` is an unknown command and exits 2.
@@ -467,6 +473,10 @@ Independent inventory checks can run in parallel. The display and saved report k
 The concise view skips optional program version checks unless startup fails and the program list is needed.
 `dots --verbose status` prints the full inventory, including program versions, the manager version, skill links and each declared item.
 
+**New after 0.6.2:** when the latest saved `dots up` failed or has something that needs attention, `dots status` says so with its age and points to `dots up --last`.
+`dots --verbose status` also shows the update schedule.
+Neither changes the exit status.
+
 Source inspection uses local Git data only.
 It distinguishes uncommitted edits from commits on `dev` missing from the cached `origin/dev`.
 Without that ref the count is unknown.
@@ -504,6 +514,10 @@ Use `dots --verbose up --dry-run` (with `--mas` if selected) to list every decla
 Incoming changes, installed versions, exact upgrades and script effects remain unknown.
 Exit 0 means the preview completed. An actual update may still fail.
 
+**New after 0.6.2:** only one `dots up` runs at a time for each user.
+While one is running, a second says so, runs no stage, saves no report and exits 1; `--dry-run` and `--last` still work.
+If `dots` cannot create the lock, it warns and carries on.
+
 `--mas` includes Mac App Store updates on macOS, also in the preview.
 `--last` prints the last saved `dots up` report and exits with the status recorded in it. Combining it with `--mas` or `--dry-run` exits 2.
 An ordinary update appears as `updated  item  old → new` in live output, in `--plain` and in replay.
@@ -529,6 +543,7 @@ The stages run in this order:
    A pass without eligible work is skipped.
    If eligible work is left that the pass cannot select while keeping pins and exclusions, the manager stage fails before it changes any package, and says why.
    Other independent stages carry on under the usual `dots up` rules.
+   **New after 0.6.2:** without a terminal, and unless the user is root or `sudo` works without a password, the passes for apt, dnf, pacman and apk are deferred even when nothing is due, with `dots up` in a terminal as the next action.
    An eligible cask declared present is installed when it is missing.
    An eligible installed cask declared present is upgraded, unless its metadata marks it as auto-updating or `dots_self_updating_casks` lists it.
 6. **Tools.** Installs newly declared mise tools, then upgrades the declared tools; a tool pinned to a revision stays at that revision, and versions that are replaced stay installed.
@@ -557,6 +572,36 @@ If the configuration becomes invalid during the run, the run stops with exit sta
 `dots up` never prunes undeclared packages or old versions, never restarts services and never updates project dependencies.
 Its sync stage pushes `dev` just as `dots sync` does; `dots up` never pushes `main` or opens a pull request.
 Changes to packages, tools and the standalone mise come from comparing the state before and after their stage; hooks and recipes report theirs through `DOTS_CHANGES`; the sync stage reports the configuration revision it adopted.
+
+### `dots auto-update [HH:MM|off]`
+
+**New after 0.6.2.**
+It schedules a daily `dots up --plain` for this machine, run by launchd on macOS and by a systemd user timer on Linux.
+The scheduled run is an ordinary `dots up`, its sync stage included, so in a shared configuration it pushes local edits to `dev` once they pass the usual checks.
+
+- Without an argument, it prints whether the job is on and at what time, and changes nothing.
+- `HH:MM`, a 24-hour local time with two digits on each side, writes the job to `config.local.toml` and has mise install it.
+  A second time replaces the first; anything else exits 2.
+  If mise cannot install the job, for example without a graphical login session on macOS or a systemd user manager on Linux, the command exits 1 and names the command to retry; the declaration stays.
+- `off` removes the job and its declaration, and records the answer as `vars.dots_auto_update = "off"` in `config.local.toml`.
+
+The declaration is ordinary mise configuration: `bootstrap.macos.launchd.agents.dots-up`, or `bootstrap.linux.systemd.units.dots-up` with `dots-up-timer`.
+`dots` applies it on its own, without touching other declared agents, units or services.
+It starts `dots` by a path that upgrades keep, and sets the `PATH` and configuration directories the job needs, since a scheduled job gets nothing from your shell.
+`dots up` never reinstalls the job, because that would stop a scheduled run in progress.
+
+A shared configuration file may declare the job under the same names, and mise's bootstrap then installs it on each machine that adopts the configuration.
+On a machine where you run `dots auto-update`, `config.local.toml` overrides that declaration, and `off` keeps the job off there; `dots` says so.
+
+`dots init`, and the installer after `--from` adoption, offer the job once.
+With stdin and stdout both terminals they ask, with 06:00 as the default answer; end of input means no.
+Without a terminal they schedule 06:00.
+`DOTS_AUTO_UPDATE`, set to `HH:MM` or `off`, answers for them, but does not replace a schedule or an answer that is already recorded.
+When the job cannot be installed, they warn and carry on.
+
+launchd starts a run that was missed during sleep when the Mac wakes, but not one missed while it was switched off.
+systemd starts a missed run in both cases.
+On Linux the timer runs only while the user's systemd manager does, which without `loginctl enable-linger` means while the user is logged in.
 
 ### `dots sync`
 
@@ -834,6 +879,7 @@ When the configuration root is already the top of a checkout whose stored `origi
 After a `main`-only clone, the first shared sync switches the checkout to `dev` and publishes it, as described under [Checkout shape](#checkout-shape).
 After mise's native bootstrap succeeds, the installer checks the profile again and runs `dots bootstrap persist-selected`, so the profile and machine ID are saved even when the configuration has no hook for that; only then does it select `dots`.
 If the adopted configuration declares `dots`, the installer records nothing; otherwise it records the fallback declaration in `conf.d/00-dots-manager.toml`.
+**New after 0.6.2:** last, it offers [automatic updates](#dots-auto-update-hhmmoff) as `dots init` does.
 
 `dots bootstrap complete` runs the following stages, printing a result line for each and a final count:
 
@@ -1321,6 +1367,7 @@ Backup runs native sync once, with no publication retry and no force push.
 | `MISE_CONFIG_DIR`, `XDG_CONFIG_HOME` | Consulted in that order for the configuration root when `DOTS_ROOT` is unset |
 | `DOTS_MISE_BIN` | The mise executable to use; without it, `~/.local/bin/mise`, then `mise` on `PATH` |
 | `DOTS_SKILL_LINKS` | `0` disables agent skill linking |
+| `DOTS_AUTO_UPDATE` | **New after 0.6.2.** `HH:MM` or `off` answers the offer of [automatic updates](#dots-auto-update-hhmmoff) |
 | `DOTS_PROFILE` | Left as it is for configuration commands when already set |
 | `SETUP_PROFILE`, `SETUP_MACHINE_ID` | Take precedence over the persisted profile and machine ID |
 | `SETUP_HISTORY_ORIGIN`, `SETUP_AGE_IDENTITY` | The history origin and recovery identity that bootstrap uses |

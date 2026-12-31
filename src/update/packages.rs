@@ -476,6 +476,26 @@ impl<'a, 'ctx> Update<'a, 'ctx> {
                 return;
             }
         };
+        // These pass through sudo, which would fail every day without a way to ask.
+        if matches!(name, "apt" | "dnf" | "pacman" | "apk") {
+            match crate::brew::admin_available(self.ctx) {
+                Ok(true) => (),
+                available => {
+                    step(self.run, format!("{name} packages"), |id| {
+                        available.map_err(issue)?;
+                        self.run.issue(
+                            id,
+                            Issue::new(
+                                format!("{name} packages need administrator access."),
+                                "Run dots up in a terminal.",
+                            ),
+                        );
+                        Ok(Outcome::Deferred)
+                    });
+                    return;
+                }
+            }
+        }
         let tracked = self.tracked_names(name, &manager, resolved.is_some());
         // The initial inspection is the apply baseline. Its successful result
         // is the upgrade baseline. Never reuse a snapshot across a failed read.

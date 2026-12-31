@@ -1,3 +1,5 @@
+#[path = "support/scheduler.rs"]
+mod scheduler;
 mod support;
 
 use std::env;
@@ -986,4 +988,179 @@ fn new_existing_repository_reports_only_a_held_source_lock() {
         "{unlocked}"
     );
     assert!(lock_path.is_file());
+}
+
+// A real init in the active root, with launchd and systemd faked.
+fn scheduling_dots<'a>(world: &'a World, root: &Path) -> FixtureCommand<'a> {
+    let mut command = fixture_dots(world);
+    scheduler::schedule_with(world, &mut command);
+    command
+        .env("SCHEDULER_REAL_MISE", world.home().join("mise-guard"))
+        .env("DOTS_ROOT", root)
+        .env("MISE_CONFIG_DIR", root)
+        .env("MISE_CEILING_PATHS", world.base())
+        .env("MISE_TRUSTED_CONFIG_PATHS", world.base())
+        .env_remove("DOTS_AUTO_UPDATE");
+    command
+}
+
+fn scheduled(root: &Path) -> Option<String> {
+    scheduler::declared_time(&root.join("config.local.toml"))
+}
+
+const PROMPT: &str = "Update this machine automatically every day?";
+
+#[test]
+fn new_headless_init_turns_daily_updates_on_once() {
+    let world = World::new();
+    let root = fresh(&world);
+    let run = || success(scheduling_dots(&world, &root).arg("init").output().unwrap());
+    let first = run();
+    assert!(
+        first.contains(
+            "Updating this machine daily at 06:00; change it with dots auto-update HH:MM or off.\n"
+        ),
+        "{first}"
+    );
+    assert!(!first.contains(PROMPT), "{first}");
+    assert_eq!(scheduled(&root).unwrap(), "06:00");
+    // The machine-local declaration stays out of the seed commit.
+    assert_eq!(git(&world, &root, &["status", "--porcelain"]), "");
+    assert!(
+        !git(&world, &root, &["ls-tree", "-r", "--name-only", "HEAD"]).contains("config.local")
+    );
+    let calls = scheduler::native_calls(&world);
+    let again = run();
+    assert!(!again.contains("daily at"), "{again}");
+    assert_eq!(scheduler::native_calls(&world), calls);
+}
+
+#[test]
+fn new_init_prompt_accepts_a_time_or_no() {
+    for (reply, time) in [
+        (&b"\n"[..], Some("06:00")),
+        (b"6\n18:30\n", Some("18:30")),
+        (b"n\n", None),
+        // Ctrl-D at the start of a line ends the input.
+        (b"\x04", None),
+    ] {
+        let world = World::new();
+        let root = fresh(&world);
+        let mut command = scheduling_dots(&world, &root);
+        let output = success(terminal(command.arg("init"), reply));
+        assert!(
+            output.contains(
+                "Update this machine automatically every day? Enter for 06:00, a time as HH:MM, or n: "
+            ),
+            "{output}"
+        );
+        assert_eq!(scheduled(&root).as_deref(), time, "{output}");
+        assert_eq!(
+            output.contains("Use a time such as 06:00 or 18:30, or n."),
+            reply.starts_with(b"6"),
+            "{output}"
+        );
+        if time.is_none() {
+            assert!(
+                output.contains(
+                    "Automatic updates are off; turn them on with dots auto-update HH:MM."
+                ),
+                "{output}"
+            );
+            assert!(scheduler::native_calls(&world).is_empty());
+            // Neither a terminal nor a script asks or decides again.
+            let mut command = scheduling_dots(&world, &root);
+            let later = success(terminal(command.arg("init"), b""));
+            assert!(!later.contains(PROMPT), "{later}");
+            success(scheduling_dots(&world, &root).arg("init").output().unwrap());
+            assert_eq!(scheduled(&root), None);
+        }
+    }
+}
+
+#[test]
+fn new_init_takes_the_answer_from_the_environment() {
+    for (answer, time, warning) in [
+        ("07:15", Some("07:15"), None),
+        ("off", None, None),
+        (
+            "7pm",
+            None,
+            Some("DOTS_AUTO_UPDATE must be off or a time as HH:MM"),
+        ),
+    ] {
+        let world = World::new();
+        let root = fresh(&world);
+        let mut command = scheduling_dots(&world, &root);
+        command.env("DOTS_AUTO_UPDATE", answer);
+        let output = terminal(command.arg("init"), b"");
+        let output = success(output);
+        assert!(!output.contains(PROMPT), "{output}");
+        assert_eq!(scheduled(&root).as_deref(), time, "{output}");
+        if let Some(warning) = warning {
+            assert!(output.contains(warning), "{output}");
+        }
+    }
+}
+
+#[test]
+fn new_init_only_warns_when_the_job_cannot_be_installed() {
+    let world = World::new();
+    let root = fresh(&world);
+    fs::write(world.home().join("unavailable"), "").unwrap();
+    let output = scheduling_dots(&world, &root).arg("init").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .last()
+            .unwrap(),
+        "dots: warning: could not turn on daily updates: no login session; \
+         retry with dots auto-update 06:00"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Next: dots up"));
+}
+
+#[test]
+fn new_init_and_the_installer_step_respect_a_declared_job() {
+    let world = World::new();
+    let root = fresh(&world);
+    fs::create_dir(&root).unwrap();
+    let declaration = if cfg!(target_os = "macos") {
+        "[bootstrap.macos.launchd.agents.dots-up]\nprogram = \"/bin/true\"\n"
+    } else {
+        "[bootstrap.linux.systemd.units.dots-up]\nexec_start = \"/bin/true\"\n"
+    };
+    fs::write(
+        root.join("config.toml"),
+        format!("[vars]\ndots_profiles = \"default\"\n{declaration}"),
+    )
+    .unwrap();
+    for argument in ["init", "__offer-auto-update"] {
+        let output = success(
+            scheduling_dots(&world, &root)
+                .arg(argument)
+                .output()
+                .unwrap(),
+        );
+        assert!(!output.contains("daily at"), "{output}");
+    }
+    assert!(scheduler::native_calls(&world).is_empty());
+    assert_eq!(scheduled(&root), None);
+}
+
+#[test]
+fn new_init_of_another_directory_leaves_the_schedule_alone() {
+    let world = World::new();
+    let root = fresh(&world);
+    let output = success(
+        scheduling_dots(&world, world.root())
+            .arg("init")
+            .arg(&root)
+            .output()
+            .unwrap(),
+    );
+    assert!(!output.contains("daily at"), "{output}");
+    assert!(scheduler::native_calls(&world).is_empty());
+    assert_eq!(scheduled(&root), None);
 }

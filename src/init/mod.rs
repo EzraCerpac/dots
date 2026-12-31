@@ -113,6 +113,10 @@ pub fn init(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
     }
     remote::configure(&git, vars.source_repo.as_ref(), created_seed)?;
     manager::ensure(ctx, &git)?;
+    // Scaffolding another directory must not move this machine's job to it.
+    if !outside_active_root {
+        crate::auto_update::offer(ctx);
+    }
     if crate::config_commands::ExecutableOrigin::current(&ctx.env)
         .is_ok_and(|origin| origin.installer == "mise")
     {

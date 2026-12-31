@@ -164,6 +164,8 @@ impl World {
             .env("MISE_CONFIG_DIR", self.home.join(".config/mise"))
             .env("MISE_CEILING_PATHS", &self.base)
             .env("DOTS_SKILL_LINKS", "0")
+            // A real init or adoption must never schedule a real job.
+            .env("DOTS_AUTO_UPDATE", "off")
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
             .env("XDG_DATA_HOME", self.home.join(".local/share"))

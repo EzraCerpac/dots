@@ -755,6 +755,11 @@ fn unchanged_routine_packages_respect_exception_holds() {
     );
     package_backend(&world, "linux");
     holds(&world, "desktop\towner\thold=apt:held\n");
+    let up = |world| {
+        let mut command = up(world);
+        command.env("FIXTURE_SUDO", "1");
+        command
+    };
     success(up(&world).output().unwrap());
     assert!(installed(&world, "apt:regular"));
     assert!(!installed(&world, "apt:held"));
@@ -772,6 +777,31 @@ fn unchanged_routine_packages_respect_exception_holds() {
     holds(&world, "server\towner\thold=apt:held\n");
     success(up(&world).output().unwrap());
     assert!(installed(&world, "apt:held"));
+}
+
+#[test]
+fn new_up_defers_system_packages_it_has_no_way_to_authorize() {
+    // Root needs no sudo.
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let world = fixture("\n[bootstrap.packages]\n\"apt:regular\" = \"latest\"\n");
+    package_backend(&world, "linux");
+    let output = success(up(&world).output().unwrap());
+    assert!(
+        output.contains("apt packages need administrator access."),
+        "{output}"
+    );
+    assert!(output.contains("Run dots up in a terminal."), "{output}");
+    assert!(!installed(&world, "apt:regular"));
+    let log = calls(&world);
+    assert!(
+        !log.lines()
+            .any(|call| call.contains("apply") || call.contains("upgrade")),
+        "{log}"
+    );
+    success(up(&world).env("FIXTURE_SUDO", "1").output().unwrap());
+    assert!(installed(&world, "apt:regular"));
 }
 
 #[test]
@@ -1132,7 +1162,12 @@ chmod +x "$ASDF_INSTALL_PATH/bin/fixture-tool""#,
     );
     assert_eq!(published_revision, local_revision, "{receipt}");
     assert!(!installed(&b, "apt:fixture-package") && !tool(&b).exists());
-    success(dots(&b).args(["--verbose", "up"]).output().unwrap());
+    let up = || {
+        let mut command = dots(&b);
+        command.env("FIXTURE_SUDO", "1").args(["--verbose", "up"]);
+        command
+    };
+    success(up().output().unwrap());
     assert!(installed(&b, "apt:fixture-package") && tool(&b).is_file());
     let mtimes = |world: &World| {
         [
@@ -1144,7 +1179,7 @@ chmod +x "$ASDF_INSTALL_PATH/bin/fixture-tool""#,
         ]
     };
     let before = mtimes(&b);
-    success(dots(&b).args(["--verbose", "up"]).output().unwrap());
+    success(up().output().unwrap());
     assert_eq!(mtimes(&b), before);
     assert!(
         success(

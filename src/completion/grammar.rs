@@ -114,6 +114,7 @@ pub(super) fn complete(
                     }
                 }
             }
+            "auto-update" => push_match(&mut result, prefix, "off", "Stop daily updates", true),
             "add" => add_prefixes(&mut result, prefix, &state.positionals, state.used("asset")),
             "remove" => {
                 if let Some(root) = root {

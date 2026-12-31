@@ -10,7 +10,7 @@ use crate::completion::Shell;
 use crate::config::Root;
 use crate::config_commands::Invocation;
 use crate::{Ctx, Env, Fail, Flags, bootstrap, brew, completion, config_commands, exceptions};
-use crate::{history, init, inspect, packages, receipt, skill, sync, ui, update};
+use crate::{auto_update, history, init, inspect, packages, receipt, skill, sync, ui, update};
 
 const HELP: &str = include_str!("cli-help.txt");
 
@@ -171,6 +171,12 @@ pub fn tree() -> Command {
             .arg(flag("dry-run", "Preview local edits, declarations and hooks without making changes").conflicts_with("last"))
             .arg(flag("mas", "Include Mac App Store updates (macOS)").conflicts_with("last"))
             .arg(flag("last", "Print the last update report")))
+        .subcommand(sub("auto-update", "Run dots up every day, or show the schedule")
+            .arg(Arg::new("TIME").value_parser(clap::builder::NonEmptyStringValueParser::new()))
+            .after_help(concat!(
+                "TIME is HH:MM, 24-hour local time, or off. Without TIME, show the schedule.\n",
+                "dots init turns it on at 06:00; DOTS_AUTO_UPDATE=HH:MM|off answers in advance."
+            )))
         .subcommand(sub("sync", "Share configuration edits and apply others' changes")
             .arg(flag("last", "Replay the latest receipt without the network"))
             .arg(flag("strict", "Require a completed shared sync, including already up to date").conflicts_with("last"))
@@ -573,6 +579,16 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
         return bootstrap::check_profile(&root, profile);
     }
 
+    // The installer runs this after adopting a configuration, which skips init.
+    if let [_, action] = argv.as_slice()
+        && action == "__offer-auto-update"
+    {
+        let ctx = context(Flags::default())?;
+        require_config(&ctx.root)?;
+        auto_update::offer(&ctx);
+        return Ok(0);
+    }
+
     let index = command_index(&argv);
     let word = index.map(|index| &argv[index]);
     // Clap treats a word such as -hello as a short-option cluster starting with -h.
@@ -703,6 +719,7 @@ pub fn run(argv: Vec<OsString>) -> Result<u8, Fail> {
         "reports" => ui::reports(&ctx, args),
         "up" if args.get_flag("last") => ui::last(&ctx, args),
         "up" => update::up(&ctx, args),
+        "auto-update" => auto_update::auto_update(&ctx, args),
         "status" => inspect::status(ctx),
         "test" => inspect::test(&ctx, tail),
         "retire-dotfiles" => inspect::retire_dotfiles(&ctx, args),

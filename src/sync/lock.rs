@@ -20,6 +20,11 @@ const FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
 impl RepoLock {
     /// `common_git_dir` is the canonical, physical Git common directory.
     pub fn try_acquire(common_git_dir: &Path) -> io::Result<Option<Self>> {
+        Self::try_acquire_file(&common_git_dir.join(NAME))
+    }
+
+    /// The same advisory lock on any private file, kept in place likewise.
+    pub(crate) fn try_acquire_file(path: &Path) -> io::Result<Option<Self>> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -27,7 +32,7 @@ impl RepoLock {
             .truncate(false)
             .mode(0o600)
             .custom_flags(FLAGS)
-            .open(common_git_dir.join(NAME))?;
+            .open(path)?;
         validate(&file)?;
         loop {
             match file.try_lock() {

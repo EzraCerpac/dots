@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::config::{Exceptions, RepoSetting, Vars, selection};
 use crate::config_commands;
 use crate::process::{Mise, mise_version};
-use crate::report::Command;
+use crate::report::{self, Command};
 use crate::run::{Issue, Outcome, Run, Sink, StageId};
 use crate::{Ctx, Fail, skill};
 
@@ -144,6 +144,9 @@ pub fn status(mut ctx: Ctx) -> Result<u8, Fail> {
                 stage,
                 exceptions(run, selected.profile.as_deref().unwrap_or_default()),
             );
+        }
+        if !run.cancelled() {
+            updates(run, mise);
         }
         failed
     });
@@ -520,6 +523,68 @@ fn exceptions(run: &Run<'_>, profile: &str) -> Result<Vec<Group>, Fail> {
     Ok(vec![group])
 }
 
+/// The schedule, and a saved `dots up` that wants a look. Informational: neither
+/// makes status fail.
+fn updates(run: &Run<'_>, mise: &Mise<'_>) {
+    let ctx = run.ctx();
+    let mut group = Group::new("Updates", ctx.flags.verbose);
+    if ctx.flags.verbose {
+        let schedule = mise
+            .command_in_run(run, ["config", "ls", "--json"])
+            .and_then(|command| read_json(run, command, "inspect the update schedule"))
+            .and_then(|listing| crate::auto_update::schedule(ctx, &listing));
+        match schedule {
+            Ok((true, text)) => {
+                let state = if text == "off" { "skipped" } else { "ok" };
+                group.add("schedule", state, &text, None);
+            }
+            Ok((false, text)) => group.add(
+                "schedule",
+                "attention",
+                &text,
+                Some("Run dots auto-update HH:MM to install the schedule."),
+            ),
+            Err(error) => group.add("schedule", "unknown", &error.to_string(), None),
+        }
+    }
+    let last = report::latest(&ctx.env, Command::Up)
+        .ok()
+        .flatten()
+        .filter(|report| report.status != 0 || crate::ui::needs_attention(report));
+    if let Some(last) = last {
+        let problem = if last.status == 0 {
+            "needs attention"
+        } else {
+            "failed"
+        };
+        let age = age(report::timestamp().saturating_sub(last.finished_at_ms));
+        group.add(
+            "last dots up",
+            "attention",
+            &format!("{problem}, {age}"),
+            Some("dots up --last"),
+        );
+    }
+    if group.counts.is_empty() || run.cancelled() {
+        return;
+    }
+    let stage = run.start("Updates");
+    group.show(run, stage);
+    run.finish(stage, Outcome::Completed);
+}
+
+fn age(milliseconds: u64) -> String {
+    let minutes = milliseconds / 60_000;
+    let (count, unit) = match minutes {
+        0 => return "just now".into(),
+        1..60 => (minutes, "minute"),
+        60..1440 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
 fn item_state(value: &str) -> &'static str {
     match value {
         "applied" | "tracked" | "present" | "installed" | "ok" | "ready" | "satisfied" | "set"
@@ -683,6 +748,20 @@ mod tests {
             display_origin("git@example.invalid:a.git"),
             "example.invalid:a.git"
         );
+    }
+
+    #[test]
+    fn report_age_uses_the_largest_whole_unit() {
+        for (minutes, text) in [
+            (0, "just now"),
+            (1, "1 minute ago"),
+            (59, "59 minutes ago"),
+            (60, "1 hour ago"),
+            (1439, "23 hours ago"),
+            (2880, "2 days ago"),
+        ] {
+            assert_eq!(age(minutes * 60_000), text);
+        }
     }
 
     #[test]

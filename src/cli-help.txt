@@ -16,6 +16,7 @@ Everyday:
   add REQUEST...        Install software or adopt a dotfile, and record it
   remove TARGET...      Uninstall software or restore an adopted dotfile
   test [ARGS...]        Run the configuration's tests/run
+  auto-update [TIME]    Run dots up every day at HH:MM, or off; show the schedule
 
 New machines and private settings:
   init [DIR]            Create a configuration and its Git repository

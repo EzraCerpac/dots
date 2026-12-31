@@ -594,7 +594,7 @@ fn literal_pattern(name: &str) -> String {
     pattern
 }
 
-fn admin_available(ctx: &Ctx) -> Result<bool, Fail> {
+pub(crate) fn admin_available(ctx: &Ctx) -> Result<bool, Fail> {
     if nix::unistd::geteuid().is_root() || (io::stdin().is_terminal() && io::stdout().is_terminal())
     {
         return Ok(true);

@@ -18,7 +18,7 @@ use crate::config_commands::{ExecutableOrigin, PIN_PREFIX};
 use crate::{Ctx, Fail};
 
 pub(crate) use mise::{
-    config_paths, direct_tool_path, mise_binary, mise_version, quiet_probe, require_mise,
+    config_paths, direct_tool_path, isolate, mise_binary, mise_version, quiet_probe, require_mise,
     tool_path, validate_selection,
 };
 

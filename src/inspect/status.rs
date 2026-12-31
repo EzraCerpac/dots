@@ -529,10 +529,13 @@ fn updates(run: &Run<'_>, mise: &Mise<'_>) {
     let ctx = run.ctx();
     let mut group = Group::new("Updates", ctx.flags.verbose);
     if ctx.flags.verbose {
-        let schedule = mise
-            .command_in_run(run, ["config", "ls", "--json"])
-            .and_then(|command| read_json(run, command, "inspect the update schedule"))
-            .and_then(|listing| crate::auto_update::schedule(ctx, &listing));
+        let schedule = crate::auto_update::schedule(ctx, |args| {
+            read_json(
+                run,
+                mise.command_in_run(run, args)?,
+                "inspect the update schedule",
+            )
+        });
         match schedule {
             Ok((true, text)) => {
                 let state = if text == "off" { "skipped" } else { "ok" };
@@ -542,7 +545,7 @@ fn updates(run: &Run<'_>, mise: &Mise<'_>) {
                 "schedule",
                 "attention",
                 &text,
-                Some("Run dots auto-update HH:MM to install the schedule."),
+                Some("Run dots auto-update HH:MM or off."),
             ),
             Err(error) => group.add("schedule", "unknown", &error.to_string(), None),
         }

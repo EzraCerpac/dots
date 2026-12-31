@@ -613,7 +613,7 @@ fn new_up_runs_one_at_a_time() {
     let f = UpdateFixture::new();
     f.hook(
         "10-background",
-        "sleep 60 >/dev/null 2>&1 </dev/null &\necho $! > \"$HOME/child\"",
+        "[ ! -e \"$HOME/child\" ] || exit 0\nsleep 60 >/dev/null 2>&1 </dev/null &\necho $! > \"$HOME/child\"",
     );
     let state = f.world.home().join(".local/state/dots");
     fs::DirBuilder::new()

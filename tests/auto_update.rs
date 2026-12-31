@@ -55,6 +55,15 @@ fn local(world: &World) -> PathBuf {
     world.root().join("config.local.toml")
 }
 
+/// The installed file that starts the job.
+fn installed(world: &World) -> PathBuf {
+    world.home().join(if cfg!(target_os = "macos") {
+        "Library/LaunchAgents/dev.mise.dots-up.plist"
+    } else {
+        ".config/systemd/user/dev.mise.dots-up.service"
+    })
+}
+
 fn document(path: &Path) -> DocumentMut {
     fs::read_to_string(path).unwrap().parse().unwrap()
 }
@@ -179,7 +188,7 @@ fn new_auto_update_overrides_a_shared_declaration_on_this_machine() {
     fs::write(world.root().join("config.toml"), &config).unwrap();
     let (stdout, _) = success(dots(&world, &["auto-update"]));
     assert!(
-        stdout.starts_with("auto-update: declared at 04:00 but not installed"),
+        stdout.starts_with("auto-update: declared at 04:00 but not active: it is missing"),
         "{stdout}"
     );
 
@@ -225,8 +234,78 @@ fn new_auto_update_reports_a_job_it_could_not_install() {
     );
     assert_eq!(
         success(dots(&world, &["auto-update"])).0,
-        "auto-update: declared at 06:00 but not installed; run dots auto-update 06:00\n"
+        "auto-update: declared at 06:00 but not active: no login session; \
+         run dots auto-update 06:00\n"
     );
+}
+
+#[test]
+fn new_auto_update_reports_an_installed_job_that_differs() {
+    let world = fixture();
+    success(dots(&world, &["auto-update", "06:00"]));
+    fs::write(world.home().join("differs"), "").unwrap();
+    assert_eq!(
+        success(dots(&world, &["auto-update"])).0,
+        "auto-update: declared at 06:00 but not active: an older version is installed; \
+         run dots auto-update 06:00\n"
+    );
+}
+
+#[test]
+fn new_auto_update_leaves_another_job_of_that_name_alone() {
+    let world = fixture();
+    let file = installed(&world);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "backup").unwrap();
+    let before = fs::read(local(&world)).unwrap();
+    let refused = |reason: &str| {
+        for request in ["06:00", "off"] {
+            let output = dots(&world, &["auto-update", request]);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains(reason), "{stderr}");
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"backup");
+        assert_eq!(fs::read(local(&world)).unwrap(), before);
+        assert!(scheduler::native_calls(&world).is_empty());
+    };
+    refused("belongs to another job");
+
+    fs::write(
+        world.root().join("config.toml"),
+        format!("{CONFIG}[bootstrap.services.dots-up]\nscope = \"user\"\nrun = \"backup\"\n"),
+    )
+    .unwrap();
+    refused("bootstrap.services.dots-up in ");
+}
+
+#[test]
+fn new_auto_update_off_removes_the_declaration_before_the_job() {
+    let world = fixture();
+    success(dots(&world, &["auto-update", "06:00"]));
+
+    // Without the edit, the job stays as declared.
+    let state = world.root().join(".setup-state");
+    let _ = fs::remove_dir_all(&state);
+    fs::write(&state, "").unwrap();
+    assert_eq!(dots(&world, &["auto-update", "off"]).status.code(), Some(2));
+    assert!(installed(&world).exists());
+    assert_eq!(
+        scheduler::declared_time(&local(&world)).as_deref(),
+        Some("06:00")
+    );
+    fs::remove_file(&state).unwrap();
+
+    // A job that stays behind is reported, and can be removed later.
+    fs::write(world.home().join("stuck"), "").unwrap();
+    let output = dots(&world, &["auto-update", "off"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(scheduler::declared_time(&local(&world)), None);
+    let (stdout, _) = success(dots(&world, &["auto-update"]));
+    assert!(stdout.starts_with("auto-update: off, but "), "{stdout}");
+    fs::remove_file(world.home().join("stuck")).unwrap();
+    success(dots(&world, &["auto-update", "off"]));
+    assert!(!installed(&world).exists());
 }
 
 #[test]
@@ -247,6 +326,8 @@ fn new_scheduled_job_runs_the_mise_shim() {
         prepare(&world, world.command(&installed))
             .env("DOTS_ROOT", &root)
             .env("MISE_CONFIG_DIR", &root)
+            .env("MISE_INSTALLS_DIR", data.join("installs"))
+            .env("MISE_OVERRIDE_CONFIG_FILENAMES", "other.toml")
             .args(["auto-update", "06:00"])
             .output()
             .unwrap(),
@@ -261,6 +342,10 @@ fn new_scheduled_job_runs_the_mise_shim() {
             format!(":\"{}\" up --plain", shim.display())
         );
     }
+    assert_eq!(
+        job["environment"]["MISE_INSTALLS_DIR"].as_str(),
+        data.join("installs").to_str()
+    );
     // The default root needs no variables naming it.
     for name in ["DOTS_ROOT", "MISE_CONFIG_DIR", "DOTS_MISE_BIN"] {
         assert!(job["environment"].get(name).is_none(), "{name}");

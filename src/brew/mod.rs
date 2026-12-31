@@ -594,9 +594,13 @@ fn literal_pattern(name: &str) -> String {
     pattern
 }
 
-pub(crate) fn admin_available(ctx: &Ctx) -> Result<bool, Fail> {
-    if nix::unistd::geteuid().is_root() || (io::stdin().is_terminal() && io::stdout().is_terminal())
-    {
+/// Whether sudo is not needed, or can ask for a password.
+pub(crate) fn admin_can_ask() -> bool {
+    nix::unistd::geteuid().is_root() || (io::stdin().is_terminal() && io::stdout().is_terminal())
+}
+
+fn admin_available(ctx: &Ctx) -> Result<bool, Fail> {
+    if admin_can_ask() {
         return Ok(true);
     }
     Ok(recipe_command(ctx, "sudo")?

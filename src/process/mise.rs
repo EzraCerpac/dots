@@ -268,6 +268,14 @@ pub(crate) fn isolate(
     let system = scratch.path().join("system.toml");
     fs::write(&config, declaration.to_string())?;
     fs::write(&system, "")?;
+    // Each of these makes mise load another configuration file as well.
+    for name in [
+        "MISE_CD",
+        "MISE_DEFAULT_CONFIG_FILENAME",
+        "MISE_OVERRIDE_CONFIG_FILENAMES",
+    ] {
+        command.env_remove(name);
+    }
     command
         .current_dir(scratch.path())
         .env(

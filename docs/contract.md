@@ -579,11 +579,13 @@ Changes to packages, tools and the standalone mise come from comparing the state
 It schedules a daily `dots up --plain` for this machine, run by launchd on macOS and by a systemd user timer on Linux.
 The scheduled run is an ordinary `dots up`, its sync stage included, so in a shared configuration it pushes local edits to `dev` once they pass the usual checks.
 
-- Without an argument, it prints whether the job is on and at what time, and changes nothing.
+- Without an argument, it prints whether the job is on and at what time, or why the installed job does not match its declaration, and changes nothing.
 - `HH:MM`, a 24-hour local time with two digits on each side, writes the job to `config.local.toml` and has mise install it.
   A second time replaces the first; anything else exits 2.
-  If mise cannot install the job, for example without a graphical login session on macOS or a systemd user manager on Linux, the command exits 1 and names the command to retry; the declaration stays.
-- `off` removes the job and its declaration, and records the answer as `vars.dots_auto_update = "off"` in `config.local.toml`.
+  If mise cannot install the job, for example without a systemd user manager on Linux, the command exits 1 and names the command to retry; the declaration stays.
+- `off` removes the declaration and then the job, and records the answer as `vars.dots_auto_update = "off"` in `config.local.toml`.
+  If the job cannot be removed, the command exits 1 and running it again retries.
+- `HH:MM` and `off` exit 1 and change nothing when the name belongs to something else: a `bootstrap.services.dots-up`, or an installed job of that name that no configuration declares and that does not run `dots up`.
 
 The declaration is ordinary mise configuration: `bootstrap.macos.launchd.agents.dots-up`, or `bootstrap.linux.systemd.units.dots-up` with `dots-up-timer`.
 `dots` applies it on its own, without touching other declared agents, units or services.

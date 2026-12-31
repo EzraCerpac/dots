@@ -15,30 +15,45 @@ case "$*" in
     bootstrap*) ;;
     *) exec "$SCHEDULER_REAL_MISE" "$@" ;;
 esac
-[ -n "${MISE_GLOBAL_CONFIG_FILE:-}" ] || exit 95
-printf '%s\n' "$*" >> "$HOME/native-calls"
+case "$*" in
+    # Reading may use the whole configuration.
+    *' status --json') ;;
+    *)
+        [ -n "${MISE_GLOBAL_CONFIG_FILE:-}" ] || exit 95
+        # These would load other configuration beside the job.
+        [ -z "${MISE_CD+x}${MISE_OVERRIDE_CONFIG_FILENAMES+x}" ] || exit 96
+        printf '%s\n' "$*" >> "$HOME/native-calls" ;;
+esac
 agent=$HOME/Library/LaunchAgents/dev.mise.dots-up.plist
 units=$HOME/.config/systemd/user
 available=true
 [ ! -e "$HOME/unavailable" ] || available=false
+state=loaded desired=true
+if [ -e "$HOME/differs" ]; then
+    state=differs desired=false
+elif [ ! -e "$agent" ] && [ ! -e "$units/dev.mise.dots-up-timer.timer" ]; then
+    state=missing desired=false
+fi
 case "$*" in
     'bootstrap macos launchd-agents apply --yes'|'bootstrap linux systemd-units apply --yes')
         cp "$MISE_GLOBAL_CONFIG_FILE" "$HOME/applied.toml"
         $available || exit 0
         if grep -q 'state = "absent"' "$MISE_GLOBAL_CONFIG_FILE"; then
+            [ ! -e "$HOME/stuck" ] || exit 0
             rm -f "$units/dev.mise.dots-up.service" "$units/dev.mise.dots-up-timer.timer"
         elif [ "$2" = macos ]; then
-            mkdir -p "${agent%/*}"; : > "$agent"
+            mkdir -p "${agent%/*}"
+            printf '<string>up</string><string>--plain</string>\n' > "$agent"
         else
             mkdir -p "$units"
-            : > "$units/dev.mise.dots-up.service"
-            : > "$units/dev.mise.dots-up-timer.timer"
+            echo 'ExecStart=dots up --plain' > "$units/dev.mise.dots-up.service"
+            echo 'Unit=dev.mise.dots-up.service' > "$units/dev.mise.dots-up-timer.timer"
         fi ;;
     'bootstrap macos launchd-agents status --json')
-        printf '{"launchd":{"available":%s,"reason":"no login session","agents":[{"state":"loaded"}]}}\n' $available ;;
+        printf '{"launchd":{"available":%s,"reason":"no login session","agents":[{"name":"dots-up","state":"%s"}]}}\n' $available $state ;;
     'bootstrap linux systemd-units status --json')
-        printf '{"systemd":{"available":%s,"reason":"no login session","units":[{"desired":true}]}}\n' $available ;;
-    'bootstrap services remove dots-up') rm -f "$agent" ;;
+        printf '{"systemd":{"available":%s,"reason":"no login session","units":[{"name":"dots-up","state":"%s","desired":%s},{"name":"dots-up-timer","state":"%s","desired":%s}]}}\n' $available $state $desired $state $desired ;;
+    'bootstrap services remove dots-up') [ -e "$HOME/stuck" ] || rm -f "$agent" ;;
     *) exit 97 ;;
 esac
 "#;

@@ -85,10 +85,11 @@ impl Platform {
         }
     }
 
-    fn command(self, action: &'static str) -> [&'static str; 4] {
+    fn command(self, action: &'static str) -> [&'static str; 5] {
+        let option = if action == "apply" { "--yes" } else { "--json" };
         match self {
-            Self::Launchd => ["bootstrap", "macos", "launchd-agents", action],
-            Self::Systemd => ["bootstrap", "linux", "systemd-units", action],
+            Self::Launchd => ["bootstrap", "macos", "launchd-agents", action, option],
+            Self::Systemd => ["bootstrap", "linux", "systemd-units", action, option],
         }
     }
 
@@ -109,6 +110,23 @@ impl Platform {
             .map(|file| home.join(file))
             .filter(|path| path.symlink_metadata().is_ok())
             .collect()
+    }
+}
+
+/// Whether mise wrote this file for a scheduled `dots up`, not for another job
+/// that has the same name.
+fn ours(platform: Platform, file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    match platform {
+        Platform::Launchd => ["up", "--plain"]
+            .iter()
+            .all(|arg| text.contains(&format!("<string>{arg}</string>"))),
+        Platform::Systemd => text.lines().any(|line| {
+            line == "Unit=dev.mise.dots-up.service"
+                || (line.starts_with("ExecStart=") && line.ends_with(" up --plain"))
+        }),
     }
 }
 
@@ -258,20 +276,51 @@ fn declared_time(platform: Platform, entry: &Item) -> Option<Time> {
     }
 }
 
-/// The declarations among the files of `mise config ls --json`, which lists the
-/// one that wins first.
-fn declarations(ctx: &Ctx, platform: Platform, listing: &Json) -> Result<Vec<Declared>, Fail> {
+/// Where the active configuration files mention the job.
+struct Declarations {
+    /// The one that wins comes first.
+    job: Vec<Declared>,
+    /// A file whose `[bootstrap.services]` uses the job's name for a service.
+    service: Option<PathBuf>,
+}
+
+impl Declarations {
+    /// mise names the files of both kinds of declaration alike, so installing or
+    /// removing the job must not hit another one.
+    fn check_name(&self, platform: Platform, installed: &[PathBuf]) -> Result<(), String> {
+        if let Some(file) = &self.service {
+            return Err(format!(
+                "bootstrap.services.{JOB} in {} uses the same name; rename that service",
+                file.display()
+            ));
+        }
+        match installed.iter().find(|file| !ours(platform, file)) {
+            Some(file) if self.job.is_empty() => Err(format!(
+                "{} belongs to another job; remove it first",
+                file.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Read the files that `mise config ls --json` lists.
+fn declarations(ctx: &Ctx, platform: Platform, listing: &Json) -> Result<Declarations, Fail> {
     let invalid = || Fail::new(1, "mise returned an invalid configuration listing");
     let local = ctx.root.path().join("config.local.toml");
     let local = physical(&local).unwrap_or(local);
     let [a, b, c, d] = platform.table();
     let mut found = Vec::new();
+    let mut service = None;
     for file in listing.as_array().ok_or_else(invalid)? {
         let path = Path::new(file["path"].as_str().ok_or_else(invalid)?);
         if path.extension().is_none_or(|extension| extension != "toml") {
             continue;
         }
         let document = passive::toml(path)?;
+        if service.is_none() && find(&document, &["bootstrap", "services", JOB]).is_some() {
+            service = Some(path.to_owned());
+        }
         let entries: Vec<_> = platform
             .names()
             .iter()
@@ -291,10 +340,13 @@ fn declarations(ctx: &Ctx, platform: Platform, listing: &Json) -> Result<Vec<Dec
             file: path.to_owned(),
         });
     }
-    Ok(found)
+    Ok(Declarations {
+        job: found,
+        service,
+    })
 }
 
-fn listed(ctx: &Ctx, mise: &Mise<'_>) -> Result<Vec<Declared>, Fail> {
+fn listed(ctx: &Ctx, mise: &Mise<'_>) -> Result<Declarations, Fail> {
     declarations(
         ctx,
         Platform::current(),
@@ -302,31 +354,41 @@ fn listed(ctx: &Ctx, mise: &Mise<'_>) -> Result<Vec<Declared>, Fail> {
     )
 }
 
-/// `on at HH:MM`, `off`, or why neither is true yet.
-fn describe(declared: Option<&Declared>, installed: bool) -> (bool, String) {
-    let Some(declared) = declared.filter(|declared| !declared.off) else {
-        return (true, "off".into());
+/// The schedule for `dots status`, and whether it is in effect as declared.
+/// `read` runs a mise command that prints JSON.
+pub(crate) fn schedule(
+    ctx: &Ctx,
+    read: impl Fn(&[&str]) -> Result<Json, Fail>,
+) -> Result<(bool, String), Fail> {
+    let platform = Platform::current();
+    let declared = declarations(ctx, platform, &read(&["config", "ls", "--json"])?)?.job;
+    let Some(declared) = declared.first().filter(|declared| !declared.off) else {
+        let left = platform.installed(&ctx.env);
+        return Ok(match left.iter().find(|file| ours(platform, file)) {
+            Some(file) => (
+                false,
+                format!(
+                    "off, but {} is still installed; run dots auto-update off",
+                    file.display()
+                ),
+            ),
+            None => (true, "off".into()),
+        });
     };
     let file = declared.file.display();
-    match (declared.time, installed) {
-        (Some(time), true) => (true, format!("on at {time}")),
-        (None, true) => (true, format!("on, with the schedule in {file}")),
-        (Some(time), false) => (
+    let active = verify(platform, &read(&platform.command("status"))?);
+    Ok(match (declared.time, active) {
+        (Some(time), Ok(())) => (true, format!("on at {time}")),
+        (None, Ok(())) => (true, format!("on, with the schedule in {file}")),
+        (Some(time), Err(reason)) => (
             false,
-            format!("declared at {time} but not installed; run dots auto-update {time}"),
+            format!("declared at {time} but not active: {reason}; run dots auto-update {time}"),
         ),
-        (None, false) => (false, format!("declared in {file} but not installed")),
-    }
-}
-
-/// The schedule for `dots status`, and whether it is in effect as declared.
-pub(crate) fn schedule(ctx: &Ctx, listing: &Json) -> Result<(bool, String), Fail> {
-    let platform = Platform::current();
-    let declared = declarations(ctx, platform, listing)?;
-    Ok(describe(
-        declared.first(),
-        !platform.installed(&ctx.env).is_empty(),
-    ))
+        (None, Err(reason)) => (
+            false,
+            format!("declared in {file} but not active: {reason}"),
+        ),
+    })
 }
 
 /// Never a path that an upgrade removes.
@@ -426,12 +488,15 @@ fn job(ctx: &Ctx, mise: &Mise<'_>) -> Result<Job, Fail> {
     if custom || (binary != preferred && is_executable(&preferred)) {
         environment.push(("DOTS_MISE_BIN", utf8(&binary)?));
     }
-    // These move the configuration, the reports and mise's installs.
+    // These move the configuration, its trust, the reports and mise's installs.
     for name in [
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
         "MISE_DATA_DIR",
+        "MISE_STATE_DIR",
+        "MISE_INSTALLS_DIR",
+        "MISE_SHIMS_DIR",
     ] {
         if let Some(value) = env.get(name).filter(|value| !value.is_empty()) {
             environment.push((name, utf8(Path::new(value))?));
@@ -463,9 +528,8 @@ fn native(mise: &Mise<'_>, args: &[&str], declaration: &DocumentMut) -> Result<V
 }
 
 /// mise skips launchd or systemd without failing when it cannot reach them.
-fn verify(platform: Platform, status: &[u8]) -> Result<(), String> {
-    let status: Json =
-        serde_json::from_slice(status).map_err(|_| "mise returned an invalid status".to_owned())?;
+/// The status may list other jobs too.
+fn verify(platform: Platform, status: &Json) -> Result<(), String> {
     let (manager, list) = match platform {
         Platform::Launchd => (&status["launchd"], "agents"),
         Platform::Systemd => (&status["systemd"], "units"),
@@ -476,16 +540,24 @@ fn verify(platform: Platform, status: &[u8]) -> Result<(), String> {
             .unwrap_or("mise did not report the job")
             .to_owned());
     }
-    let loaded = manager[list].as_array().is_some_and(|entries| {
-        !entries.is_empty()
-            && entries.iter().all(|entry| match platform {
-                Platform::Launchd => entry["state"] == "loaded",
-                Platform::Systemd => entry["desired"] == true,
-            })
-    });
-    loaded
-        .then_some(())
-        .ok_or_else(|| "mise did not load the job".to_owned())
+    for name in platform.names() {
+        let entry = manager[list]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["name"] == *name))
+            .ok_or("mise did not report the job")?;
+        let loaded = match platform {
+            Platform::Launchd => entry["state"] == "loaded",
+            Platform::Systemd => entry["desired"] == true,
+        };
+        if !loaded {
+            return Err(match entry["state"].as_str() {
+                Some("differs") => "an older version is installed".to_owned(),
+                Some(state) => format!("it is {state}"),
+                None => "mise did not load the job".to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn note_shared(shared: Option<&Declared>) {
@@ -511,73 +583,88 @@ fn turn_on(ctx: &Ctx, time: Time) -> Result<(), Fail> {
     let mise = Mise::new(ctx).map_err(|error| failed(error.to_string()))?;
     let job = job(ctx, &mise).map_err(|error| failed(error.to_string()))?;
     let declared = listed(ctx, &mise)?;
+    declared
+        .check_name(platform, &platform.installed(&ctx.env))
+        .map_err(|reason| Fail::new(1, format!("could not turn on daily updates: {reason}")))?;
     let entries = scheduled(platform, time, &job);
     let mut config = local(ctx)?;
     write(&mut config.document, platform, &entries)?;
     remove(&mut config.document, &DECLINED);
     config.make_private();
     config.install()?;
-    note_shared(declared.iter().find(|declared| !declared.local));
+    note_shared(declared.job.iter().find(|declared| !declared.local));
 
     let declaration = isolated(platform, &entries)?;
-    let [a, b, c, apply] = platform.command("apply");
-    native(&mise, &[a, b, c, apply, "--yes"], &declaration).map_err(failed)?;
-    let [a, b, c, status] = platform.command("status");
-    let status = native(&mise, &[a, b, c, status, "--json"], &declaration).map_err(failed)?;
+    native(&mise, &platform.command("apply"), &declaration).map_err(failed)?;
+    let status = native(&mise, &platform.command("status"), &declaration).map_err(failed)?;
+    let status = serde_json::from_slice(&status)
+        .map_err(|_| failed("mise returned an invalid status".into()))?;
     verify(platform, &status).map_err(failed)
 }
 
-/// Remove the installed job and its declaration, and remember the "no".
+/// Remove the declaration, remember the "no", then remove the installed job. In
+/// that order, a failure never leaves a declaration that reinstalls the job.
 fn turn_off(ctx: &Ctx) -> Result<(), Fail> {
     let platform = Platform::current();
-    let installed = !platform.installed(&ctx.env).is_empty();
     let mise = Mise::new(ctx)?;
-    let shared = listed(ctx, &mise)?
-        .into_iter()
+    let declared = listed(ctx, &mise)?;
+    let installed = platform.installed(&ctx.env);
+    if !installed.is_empty() {
+        declared
+            .check_name(platform, &installed)
+            .map_err(|reason| {
+                Fail::new(1, format!("could not turn off daily updates: {reason}"))
+            })?;
+    }
+    let shared = declared
+        .job
+        .iter()
         .find(|declared| !declared.local && !declared.off);
     let absent = disabled(platform);
-    if installed {
-        let failed =
-            |reason: String| Fail::new(1, format!("could not turn off daily updates: {reason}"));
-        match platform {
-            Platform::Launchd => native(
-                &mise,
-                &["bootstrap", "services", "remove", JOB],
-                &DocumentMut::new(),
-            ),
-            Platform::Systemd => {
-                let [a, b, c, apply] = platform.command("apply");
-                native(
-                    &mise,
-                    &[a, b, c, apply, "--yes"],
-                    &isolated(platform, &absent)?,
-                )
-            }
-        }
-        .map_err(failed)?;
-        if let Some(path) = platform.installed(&ctx.env).first() {
-            return Err(failed(format!("{} is still installed", path.display())));
-        }
-    }
+    let none = Entries::new();
     let mut config = local(ctx)?;
-    let kept = if shared.is_some() {
-        absent
-    } else {
-        Entries::new()
-    };
-    write(&mut config.document, platform, &kept)?;
+    let kept = if shared.is_some() { &absent } else { &none };
+    write(&mut config.document, platform, kept)?;
     set(&mut config.document, &DECLINED, "off".into())?;
     config.make_private();
     config.install()?;
-    note_shared(shared.as_ref());
-    Ok(())
+    note_shared(shared);
+
+    if installed.is_empty() {
+        return Ok(());
+    }
+    let failed = |reason: String| {
+        Fail::new(
+            1,
+            format!(
+                "could not remove the daily update job: {reason}; retry with dots auto-update off"
+            ),
+        )
+    };
+    match platform {
+        Platform::Launchd => native(
+            &mise,
+            &["bootstrap", "services", "remove", JOB],
+            &DocumentMut::new(),
+        ),
+        Platform::Systemd => native(
+            &mise,
+            &platform.command("apply"),
+            &isolated(platform, &absent)?,
+        ),
+    }
+    .map_err(failed)?;
+    match platform.installed(&ctx.env).first() {
+        Some(path) => Err(failed(format!("{} is still installed", path.display()))),
+        None => Ok(()),
+    }
 }
 
 pub fn auto_update(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
     match args.get_one::<String>("TIME").map(String::as_str) {
         None => {
             let mise = Mise::new(ctx)?;
-            let (_, text) = schedule(ctx, &mise.json(["config", "ls", "--json"])?)?;
+            let (_, text) = schedule(ctx, |args| mise.json(args))?;
             println!("auto-update: {text}");
         }
         Some("off") => {
@@ -620,7 +707,7 @@ fn ask() -> io::Result<Option<Time>> {
 
 fn try_offer(ctx: &Ctx) -> Result<(), Fail> {
     if find(&local(ctx)?.document, &DECLINED).is_some()
-        || !listed(ctx, &Mise::new(ctx)?)?.is_empty()
+        || !listed(ctx, &Mise::new(ctx)?)?.job.is_empty()
     {
         return Ok(());
     }
@@ -788,18 +875,62 @@ mod tests {
 
     #[test]
     fn only_a_reachable_loaded_job_counts() {
-        let launchd = |json: &str| verify(Platform::Launchd, json.as_bytes());
-        assert!(launchd(r#"{"launchd":{"available":true,"agents":[{"state":"loaded"}]}}"#).is_ok());
-        assert!(
-            launchd(r#"{"launchd":{"available":true,"agents":[{"state":"differs"}]}}"#).is_err()
-        );
-        assert!(launchd("{}").is_err());
+        let launchd = |json: &str| verify(Platform::Launchd, &serde_json::from_str(json).unwrap());
+        let agents = |state: &str| {
+            format!(
+                r#"{{"launchd":{{"available":true,"agents":[
+                    {{"name":"other","state":"missing"}},
+                    {{"name":"dots-up","state":"{state}"}}]}}}}"#
+            )
+        };
+        assert_eq!(launchd(&agents("loaded")), Ok(()));
         assert_eq!(
-            verify(
-                Platform::Systemd,
-                br#"{"systemd":{"available":false,"reason":"no manager"}}"#
-            ),
+            launchd(&agents("differs")),
+            Err("an older version is installed".to_owned())
+        );
+        assert!(launchd(r#"{"launchd":{"available":true,"agents":[]}}"#).is_err());
+        assert!(launchd("{}").is_err());
+        let systemd = |json: &str| verify(Platform::Systemd, &serde_json::from_str(json).unwrap());
+        assert_eq!(
+            systemd(r#"{"systemd":{"available":false,"reason":"no manager"}}"#),
             Err("no manager".to_owned())
         );
+        // The service without its timer never runs.
+        assert_eq!(
+            systemd(
+                r#"{"systemd":{"available":true,"units":[
+                    {"name":"dots-up","desired":true},
+                    {"name":"dots-up-timer","desired":false,"state":"missing"}]}}"#
+            ),
+            Err("it is missing".to_owned())
+        );
+    }
+
+    #[test]
+    fn only_files_written_for_dots_up_are_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("job");
+        for (platform, text, expected) in [
+            (
+                Platform::Launchd,
+                "<string>/x/dots</string>\n<string>up</string>\n<string>--plain</string>",
+                true,
+            ),
+            (Platform::Launchd, "<string>/x/backup</string>", false),
+            (
+                Platform::Systemd,
+                "[Service]\nExecStart=:\"/x/dots\" up --plain\n",
+                true,
+            ),
+            (
+                Platform::Systemd,
+                "[Timer]\nUnit=dev.mise.dots-up.service\n",
+                true,
+            ),
+            (Platform::Systemd, "[Service]\nExecStart=/x/backup\n", false),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(ours(platform, &file), expected, "{text}");
+        }
     }
 }

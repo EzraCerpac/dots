@@ -255,7 +255,9 @@ case "$*" in
     --version) printf 'dots %s (mise)\n' "$ACTUAL" ;;
     '__check-bootstrap-profile '*) echo laptop ;;
     'bootstrap persist-selected') ;;
-    'auto-update --help') [ "$LACKS" = 0 ] || exit 2 ;;
+    help)
+        [ "$LACKS" = 1 ] || echo '  auto-update [TIME]    Run dots up every day'
+        echo '  auto-update [ARGS...]' ;;
     __offer-auto-update) exit "$OFFER" ;;
     *) exit 73 ;;
 esac"#,
@@ -275,9 +277,9 @@ esac"#,
         assert!(String::from_utf8_lossy(&output.stdout).contains("Next: "));
         let trace = trace(&world);
         let offered = if lacks == "0" {
-            "dots auto-update --help\ndots __offer-auto-update\n"
+            "dots help\ndots __offer-auto-update\n"
         } else {
-            "dots auto-update --help\n"
+            "dots help\n"
         };
         assert!(trace.ends_with(offered), "{trace}");
         assert!(world.home().join(".local/bin/dots").is_symlink());

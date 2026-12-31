@@ -281,7 +281,10 @@ fi
 
 if [ -n "$source" ]; then
     # Adoption skips dots init, so offer daily updates here. An older dots lacks the command.
-    if "$dots" auto-update --help >/dev/null 2>&1; then "$dots" __offer-auto-update || :; fi
+    # Asking the command itself could run a configuration command of that name.
+    if "$dots" help 2>/dev/null | grep '^  auto-update \[TIME\] ' >/dev/null; then
+        "$dots" __offer-auto-update || :
+    fi
     printf 'Next: %s up\n' "$display"
 elif "$terminal"; then
     if [ -n "$archive" ]; then "$dots" init; fi

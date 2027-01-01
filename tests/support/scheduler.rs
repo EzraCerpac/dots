@@ -43,10 +43,10 @@ case "$*" in
             rm -f "$units/dev.mise.dots-up.service" "$units/dev.mise.dots-up-timer.timer"
         elif [ "$2" = macos ]; then
             mkdir -p "${agent%/*}"
-            printf '<string>up</string><string>--plain</string>\n' > "$agent"
+            printf '%s\n' '<plist version="1.0"><dict><key>ProgramArguments</key><array><string>/bin/dots</string><string>up</string><string>--plain</string></array></dict></plist>' > "$agent"
         else
             mkdir -p "$units"
-            echo 'ExecStart=dots up --plain' > "$units/dev.mise.dots-up.service"
+            echo 'ExecStart=:"/bin/dots" up --plain' > "$units/dev.mise.dots-up.service"
             echo 'Unit=dev.mise.dots-up.service' > "$units/dev.mise.dots-up-timer.timer"
         fi ;;
     'bootstrap macos launchd-agents status --json')

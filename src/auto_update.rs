@@ -116,16 +116,27 @@ impl Platform {
 /// Whether mise wrote this file for a scheduled `dots up`, not for another job
 /// that has the same name.
 fn ours(platform: Platform, file: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return false;
-    };
+    let dots = |program: &str| Path::new(program).ends_with("dots");
     match platform {
-        Platform::Launchd => ["up", "--plain"]
-            .iter()
-            .all(|arg| text.contains(&format!("<string>{arg}</string>"))),
-        Platform::Systemd => text.lines().any(|line| {
-            line == "Unit=dev.mise.dots-up.service"
-                || (line.starts_with("ExecStart=") && line.ends_with(" up --plain"))
+        Platform::Launchd => {
+            let Ok(plist::Value::Dictionary(agent)) = plist::Value::from_file(file) else {
+                return false;
+            };
+            !agent.contains_key("Program")
+                && matches!(
+                    agent.get("ProgramArguments").and_then(plist::Value::as_array).map(Vec::as_slice),
+                    Some([program, up, plain]) if program.as_string().is_some_and(dots)
+                        && up.as_string() == Some("up") && plain.as_string() == Some("--plain")
+                )
+        }
+        Platform::Systemd => std::fs::read_to_string(file).is_ok_and(|text| {
+            text.lines().any(|line| {
+                line == "Unit=dev.mise.dots-up.service"
+                    || line
+                        .strip_prefix("ExecStart=:\"")
+                        .and_then(|command| command.strip_suffix("\" up --plain"))
+                        .is_some_and(dots)
+            })
         }),
     }
 }
@@ -910,12 +921,16 @@ mod tests {
     fn only_files_written_for_dots_up_are_ours() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("job");
+        for (program, expected) in [("/x/dots", true), ("/x/backup", false)] {
+            let agent = format!(
+                r#"<plist version="1.0"><dict><key>ProgramArguments</key><array>
+                <string>{program}</string><string>up</string><string>--plain</string>
+                </array></dict></plist>"#
+            );
+            std::fs::write(&file, agent).unwrap();
+            assert_eq!(ours(Platform::Launchd, &file), expected, "{program}");
+        }
         for (platform, text, expected) in [
-            (
-                Platform::Launchd,
-                "<string>/x/dots</string>\n<string>up</string>\n<string>--plain</string>",
-                true,
-            ),
             (Platform::Launchd, "<string>/x/backup</string>", false),
             (
                 Platform::Systemd,
@@ -927,7 +942,11 @@ mod tests {
                 "[Timer]\nUnit=dev.mise.dots-up.service\n",
                 true,
             ),
-            (Platform::Systemd, "[Service]\nExecStart=/x/backup\n", false),
+            (
+                Platform::Systemd,
+                "[Service]\nExecStart=:\"/x/backup\" up --plain\n",
+                false,
+            ),
         ] {
             std::fs::write(&file, text).unwrap();
             assert_eq!(ours(platform, &file), expected, "{text}");

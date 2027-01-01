@@ -184,6 +184,14 @@ fn installer(exe: &Path, env: &Env) -> &'static str {
 }
 
 pub(crate) fn mise_installs(env: &Env) -> Option<PathBuf> {
+    mise_data_dir(env, "MISE_INSTALLS_DIR", "installs")
+}
+
+pub(crate) fn mise_shims(env: &Env) -> Option<PathBuf> {
+    mise_data_dir(env, "MISE_SHIMS_DIR", "shims")
+}
+
+fn mise_data_dir(env: &Env, override_name: &str, name: &str) -> Option<PathBuf> {
     let mise_data = env
         .get("MISE_DATA_DIR")
         .filter(|path| !path.is_empty())
@@ -194,9 +202,9 @@ pub(crate) fn mise_installs(env: &Env) -> Option<PathBuf> {
                 .map(|path| Path::new(path).join("mise"))
         })
         .or_else(|| env.home().map(|home| home.join(".local/share/mise")));
-    env.get("MISE_INSTALLS_DIR")
+    env.get(override_name)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| mise_data.map(|dir| dir.join("installs")))
+        .or_else(|| mise_data.map(|dir| dir.join(name)))
         .map(|dir| env.cwd().join(dir))
 }

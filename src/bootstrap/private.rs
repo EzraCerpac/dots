@@ -22,11 +22,11 @@ const HISTORY_URL: &[&str] = &["history", "origin", "url"];
 const HISTORY_BRANCH: &[&str] = &["history", "origin", "branch"];
 const AGE_FILES: &[&str] = &["settings", "age", "identity_files"];
 
-pub(super) fn local(ctx: &Ctx) -> Result<Doc, Fail> {
+pub(crate) fn local(ctx: &Ctx) -> Result<Doc, Fail> {
     Doc::open(&ctx.root.path().join("config.local.toml"))
 }
 
-fn find<'a>(doc: &'a DocumentMut, path: &[&str]) -> Option<&'a Item> {
+pub(crate) fn find<'a>(doc: &'a DocumentMut, path: &[&str]) -> Option<&'a Item> {
     let mut item = doc.as_item();
     for key in path {
         item = item.as_table_like()?.get(key)?;
@@ -47,7 +47,7 @@ fn string<'a>(doc: &'a DocumentMut, path: &[&str]) -> Result<Option<&'a str>, Fa
         .transpose()
 }
 
-fn set(doc: &mut DocumentMut, path: &[&str], mut value: Value) -> Result<(), Fail> {
+pub(crate) fn set(doc: &mut DocumentMut, path: &[&str], mut value: Value) -> Result<(), Fail> {
     let (key, parents) = path.split_last().expect("nonempty key path");
     let mut table: &mut dyn TableLike = doc.as_table_mut();
     for (index, parent) in parents.iter().enumerate() {
@@ -324,7 +324,7 @@ pub(super) fn enroll(
     bundle_recipients: &[String],
 ) -> Result<Outcome, Fail> {
     use crate::history::{self, Enroll};
-    use crate::process::{Cwd, Mise};
+    use crate::process::{Cwd, Mise, isolate};
     use crate::run::Policy;
 
     let mut derive = ctx.command(run.tool("age-keygen"), Cwd::Root)?;
@@ -392,8 +392,7 @@ pub(super) fn enroll(
         Value::from("manual"),
     )?;
 
-    // Native apply has no service selector. Load only the watcher declaration
-    // for this invocation, so enrollment cannot reconcile unrelated services.
+    // Enrollment must not reconcile unrelated services.
     let mut watcher = DocumentMut::new();
     let service_config = find(&local.document, &service[..3])
         .expect("watcher table")
@@ -405,27 +404,11 @@ pub(super) fn enroll(
     watcher
         .as_table_mut()
         .insert("bootstrap", Item::Table(bootstrap));
-    let scratch = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(watcher_error)?;
-    let config = scratch.path().join("watcher.toml");
-    let system = scratch.path().join("system.toml");
-    fs::write(&config, watcher.to_string()).map_err(watcher_error)?;
-    fs::write(&system, "").map_err(watcher_error)?;
     local.make_private();
     local.install()?;
     let mise = Mise::new(ctx)?;
     let mut apply = mise.command(["bootstrap", "services", "apply", "--yes"])?;
-    apply
-        .current_dir(scratch.path())
-        .env(
-            "MISE_CEILING_PATHS",
-            scratch.path().parent().expect("scratch parent"),
-        )
-        .env("MISE_GLOBAL_CONFIG_FILE", config)
-        .env("MISE_SYSTEM_CONFIG_FILE", system)
-        .env("MISE_HISTORY_ENABLED", "0");
+    let _scratch = isolate(&mut apply, &watcher).map_err(watcher_error)?;
     if !run
         .run(stage, apply, Policy::Ordinary)
         .is_ok_and(|status| status.success())

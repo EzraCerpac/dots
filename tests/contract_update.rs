@@ -2,7 +2,7 @@ mod support;
 
 use std::env;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Output, Stdio};
 
@@ -30,6 +30,8 @@ impl UpdateFixture {
         let mise = bin.join("mise");
         fs::write(&mise, include_bytes!("contract_update_fixtures/mise")).unwrap();
         fs::set_permissions(mise, fs::Permissions::from_mode(0o755)).unwrap();
+        // System package passes need cached sudo without a terminal.
+        script(&bin.join("sudo"), "[ \"$*\" = '-n true' ]");
 
         // Keep project and user shims, other dots releases, and package
         // managers off PATH. Node and jq are only used by the v0.4.0 oracle.
@@ -605,3 +607,43 @@ fn unchanged_add_refuses_a_held_package_even_with_a_tap_and_version() {
 
 #[path = "contract_update_fixtures/review.rs"]
 mod review;
+
+#[test]
+fn new_up_runs_one_at_a_time() {
+    let f = UpdateFixture::new();
+    f.hook(
+        "10-background",
+        "[ ! -e \"$HOME/child\" ] || exit 0\nsleep 60 >/dev/null 2>&1 </dev/null &\necho $! > \"$HOME/child\"",
+    );
+    let state = f.world.home().join(".local/state/dots");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    let held = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(state.join("up.lock"))
+        .unwrap();
+    held.lock().unwrap();
+
+    let refused = run(&mut f.up("--plain"));
+    assert_eq!(refused.status.code(), Some(1), "{}", output_text(&refused));
+    assert_eq!(refused.stderr, b"dots: another dots up is running\n");
+    assert!(refused.stdout.is_empty(), "{}", output_text(&refused));
+    assert!(!state.join("reports").exists());
+    assert!(!f.world.home().join("child").exists());
+    exit(&run(f.dots().args(["up", "--dry-run"])), 0);
+
+    drop(held);
+    exit(&run(&mut f.up("--plain")), 0);
+    // A process that a hook leaves behind must not keep the lock.
+    exit(&run(&mut f.up("--plain")), 0);
+    let child = f.read_home("child");
+    let _ = std::process::Command::new("/bin/kill")
+        .arg(child.trim())
+        .stderr(Stdio::null())
+        .status();
+}

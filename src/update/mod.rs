@@ -16,7 +16,8 @@ use crate::process::Mise;
 use crate::receipt;
 use crate::report;
 use crate::run::{Change, Issue, Outcome, Policy, Run, Sink, StageId, exit_code};
-use crate::{Args, Ctx, Fail, hooks, sync};
+use crate::sync::lock::RepoLock;
+use crate::{Args, Ctx, Env, Fail, hooks, sync};
 
 const NEXT: &str = "Fix the problem above, then rerun dots up.";
 const NOT_INSTALLED: &str = "not installed";
@@ -24,11 +25,12 @@ type Versions = BTreeMap<String, String>;
 type Step = Result<Outcome, Issue>;
 
 pub fn up(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
-    let config = Config::read(ctx)?;
     let mas = args.get_flag("mas");
     if args.get_flag("dry-run") {
-        return preview::show(ctx, config, mas);
+        return preview::show(ctx, Config::read(ctx)?, mas);
     }
+    let _lock = lock(&ctx.env)?;
+    let config = Config::read(ctx)?;
     Mise::with_selection(ctx, config.selected)?;
     let run = Run::begin(ctx, Sink::Report(report::Command::Up)).with_rerun(if mas {
         "dots up --mas"
@@ -43,6 +45,24 @@ pub fn up(ctx: &Ctx, args: &Args) -> Result<u8, Fail> {
         .iter()
         .any(|stage| stage.outcome == Some(Outcome::Failed));
     Ok(run.end(u8::from(failed)))
+}
+
+/// Scheduled and manual runs can overlap, so one holds this for the whole run.
+/// Unusable state is reported but does not stop the updates.
+fn lock(env: &Env) -> Result<Option<RepoLock>, Fail> {
+    let acquire = || {
+        let state = env.state_dir()?;
+        report::ensure_directory(&state, 0o022)?;
+        RepoLock::try_acquire_file(&state.join("up.lock"))
+    };
+    match acquire() {
+        Ok(Some(lock)) => Ok(Some(lock)),
+        Ok(None) => Err(Fail::new(1, "another dots up is running")),
+        Err(error) => {
+            eprintln!("dots: warning: could not lock dots up: {error}");
+            Ok(None)
+        }
+    }
 }
 
 struct Config {

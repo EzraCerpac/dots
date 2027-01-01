@@ -2,7 +2,7 @@
 mod admission_test;
 mod bundle;
 pub(crate) mod bundle_pipe;
-mod private;
+pub(crate) mod private;
 mod source;
 
 pub use bundle::bundle;

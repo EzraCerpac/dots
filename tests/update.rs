@@ -34,6 +34,11 @@ impl Fixture {
         .unwrap();
         fixture.executable(&fixture.bin.join("mise"), include_str!("fixtures/up/mise"));
         fixture.executable(&fixture.bin.join("brew"), include_str!("fixtures/up/brew"));
+        // System package passes need cached sudo without a terminal.
+        fixture.executable(
+            &fixture.bin.join("sudo"),
+            "#!/bin/sh\n[ \"$*\" = '-n true' ]\n",
+        );
         let caller_path = std::env::var_os("PATH").unwrap_or_default();
         // node and jq are only needed by the v0.4.0 executable.
         for tool in ["git", "node", "jq"] {

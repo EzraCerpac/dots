@@ -1,3 +1,4 @@
+pub mod auto_update;
 pub mod bootstrap;
 pub mod brew;
 pub mod cli;

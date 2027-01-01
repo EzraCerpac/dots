@@ -99,7 +99,7 @@ pub(super) fn attention_disposition(stage: &Stage) -> Option<&'static str> {
     }
 }
 
-pub(super) fn needs_attention(report: &Report) -> bool {
+pub(crate) fn needs_attention(report: &Report) -> bool {
     report
         .stages
         .iter()

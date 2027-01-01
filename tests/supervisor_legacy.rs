@@ -562,6 +562,9 @@ fn unchanged_report_retention_prunes_old_completed_runs_and_keeps_active_output(
     complete();
     let oldest = reports(&world, "up").pop().expect("missing first report").0;
     let active = HeldUpdate::start(&world, UpdateInput::Terminal);
+    // Stand in for a writer that does not take the run lock, such as an older
+    // dots, so that completed reports pile up while this run is active.
+    let _ = fs::remove_file(state(&world).join("up.lock"));
     for _ in 0..10 {
         complete();
     }

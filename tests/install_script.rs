@@ -223,3 +223,65 @@ fn new_installer_refuses_a_wrong_binary_before_adoption_or_activation() {
         assert!(!world.home().join(".config/mise/config.local.toml").exists());
     }
 }
+
+#[test]
+fn new_adoption_offers_daily_updates_without_depending_on_them() {
+    // The adopted release may predate the command, and the offer may fail.
+    for (lacks, offer) in [("0", "0"), ("1", "0"), ("0", "1")] {
+        let world = fixture();
+        let bin = world.base().join("bin");
+        for (name, script) in [
+            (
+                "mise",
+                r#"if [ "$1" = --version ]; then echo 2026.11.8; exit 0; fi
+while [ "$1" = -q ] || [ "$1" = -C ]; do
+    if [ "$1" = -C ]; then shift 2; else shift; fi
+done
+case "$1" in
+    install|bootstrap) ;;
+    config) printf '  "dots"\n' ;;
+    which) printf '%s\n' "${0%/*}/candidate" ;;
+    reshim)
+        mkdir -p "$MISE_SHIMS_DIR"
+        ln -sf "${0%/*}/candidate" "$MISE_SHIMS_DIR/dots" ;;
+    settings) printf '%s\n' "$MISE_SHIMS_DIR" ;;
+    *) exit 72 ;;
+esac"#,
+            ),
+            (
+                "candidate",
+                r#"printf 'dots %s\n' "$*" >> "$TRACE"
+case "$*" in
+    --version) printf 'dots %s (mise)\n' "$ACTUAL" ;;
+    '__check-bootstrap-profile '*) echo laptop ;;
+    'bootstrap persist-selected') ;;
+    help)
+        [ "$LACKS" = 1 ] || echo '  auto-update [TIME]    Run dots up every day'
+        echo '  auto-update [ARGS...]' ;;
+    __offer-auto-update) exit "$OFFER" ;;
+    *) exit 73 ;;
+esac"#,
+            ),
+        ] {
+            fs::write(bin.join(name), format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        }
+        fs::create_dir(world.root().join(".git")).unwrap();
+        let output = installer(&world, "0.6.0")
+            .args(["--from", "example/dotfiles"])
+            .env("MISE_YES", "1")
+            .env("LACKS", lacks)
+            .env("OFFER", offer)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Next: "));
+        let trace = trace(&world);
+        let offered = if lacks == "0" {
+            "dots help\ndots __offer-auto-update\n"
+        } else {
+            "dots help\n"
+        };
+        assert!(trace.ends_with(offered), "{trace}");
+        assert!(world.home().join(".local/bin/dots").is_symlink());
+    }
+}

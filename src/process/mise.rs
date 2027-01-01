@@ -1,7 +1,7 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read, Seek};
+use std::io::{self, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
+use toml_edit::DocumentMut;
 
 use super::{Cwd, HOOK_ENV, is_executable, stage_argv};
 use crate::config::selection::{self, Selection};
@@ -252,6 +253,39 @@ impl<'a> Mise<'a> {
         command.env("PATH", result);
         Ok(())
     }
+}
+
+/// Native apply has no selector. Load only `declaration` for this command, so it
+/// cannot reconcile anything else. Keep the returned directory until it exits.
+pub(crate) fn isolate(
+    command: &mut Command,
+    declaration: &DocumentMut,
+) -> io::Result<tempfile::TempDir> {
+    let scratch = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let config = scratch.path().join("declaration.toml");
+    let system = scratch.path().join("system.toml");
+    fs::write(&config, declaration.to_string())?;
+    fs::write(&system, "")?;
+    // Each of these makes mise load another configuration file as well.
+    for name in [
+        "MISE_CD",
+        "MISE_DEFAULT_CONFIG_FILENAME",
+        "MISE_OVERRIDE_CONFIG_FILENAMES",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .current_dir(scratch.path())
+        .env(
+            "MISE_CEILING_PATHS",
+            scratch.path().parent().expect("scratch parent"),
+        )
+        .env("MISE_GLOBAL_CONFIG_FILE", config)
+        .env("MISE_SYSTEM_CONFIG_FILE", system)
+        .env("MISE_HISTORY_ENABLED", "0");
+    Ok(scratch)
 }
 
 fn on_path(env: &Env, name: &str) -> impl Iterator<Item = PathBuf> {

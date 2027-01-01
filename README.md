@@ -152,6 +152,8 @@ Machine-local files stay out of the repository, and encrypted settings history l
   Run `dots up --dry-run` first to see local edits and unpushed commits sync may share, declared software and dotfiles, and the scripts selected for this machine.
   It stays offline and makes no changes. Incoming edits, exact upgrades and script effects remain unknown.
   To preview or apply on their own, run `dots mise bootstrap plan` or `dots mise bootstrap dotfiles apply TARGET`.
+- **`dots auto-update`** shows whether this machine runs `dots up` by itself every day.
+  `dots auto-update 18:30` sets the time and `dots auto-update off` stops it; see [Automatic updates](#automatic-updates).
 - **`dots --verbose reports up`** shows recent updates with change counts and next actions.
   Use `dots up --last` for the full summary of the latest update, including any captured error tails and log locations.
 - **`dots add`** installs software and records it, or adopts a file.
@@ -165,6 +167,25 @@ Machine-local files stay out of the repository, and encrypted settings history l
   Reviewed changes reach `main` through pull requests. [The sync guide](docs/sync.md) explains a run and its receipt.
 
 `dots help` lists every command, including your configuration's own; [the command reference](docs/contract.md#command-reference) describes each.
+
+## Automatic updates
+
+A new installation runs `dots up` every day at 06:00 local time.
+`dots init` and the installer's `--from` ask first in a terminal, where you can pick another time or say no; without a terminal they turn it on.
+To decide in advance, set `DOTS_AUTO_UPDATE` to a time or to `off`, for the receiving `sh` when you use the installer.
+On a machine that already had `dots`, turn it on with `dots auto-update 06:00`.
+
+A scheduled run is an ordinary `dots up`, so in a shared configuration it also scans, commits and pushes your local edits to `dev`.
+`dots status` says when the latest run failed or needs attention, and `dots up --last` shows its report.
+
+- **Missed runs:** a Mac that was asleep catches up when it wakes, but one that was switched off waits for the next day.
+  Linux catches up after both.
+- **Linux servers:** a user timer runs only while you are logged in, unless you run `sudo loginctl enable-linger "$USER"` once.
+- **Administrator access:** nobody is there to type a password, so without passwordless `sudo`, apt, dnf, pacman and apk packages wait for a `dots up` in a terminal.
+- **Open apps:** Homebrew may upgrade an app while you are using it; pick a time when you are not.
+
+The schedule belongs to one machine and is not shared.
+[`dots auto-update`](docs/contract.md#dots-auto-update-hhmmoff) has the details.
 
 ## More
 

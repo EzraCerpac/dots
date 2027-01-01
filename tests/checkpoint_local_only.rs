@@ -470,9 +470,25 @@ fn new_checkpoint_skips_after_native_install_records_trust() {
         .expect("native mise did not write a content trust sidecar");
     let hash = fs::read(&sidecar).unwrap();
     assert_eq!(hash.len(), 64);
+    // Exercise file-scoped trust even on mise versions that only write .hash.
+    let marker = sidecar.with_extension("file");
+    if !marker.exists() {
+        checkpoint("empty");
+        fs::write(&marker, "").unwrap();
+    }
     checkpoint("empty");
     assert_eq!(fs::read(&sidecar).unwrap(), hash);
     assert!(!state.join("history/repo.git").exists());
+    assert!(fs::read(&marker).unwrap().is_empty());
+    fs::write(&marker, "unexpected").unwrap();
+    checkpoint("blocked");
+    fs::remove_file(&marker).unwrap();
+    let empty = home.join("empty");
+    fs::write(&empty, "").unwrap();
+    symlink(empty, &marker).unwrap();
+    checkpoint("blocked");
+    fs::remove_file(&marker).unwrap();
+    fs::write(&marker, "").unwrap();
 
     let config = root.join("config.toml");
     let original = fs::read_to_string(&config).unwrap();

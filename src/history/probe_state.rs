@@ -21,7 +21,7 @@ pub(super) struct ProbeState {
 #[derive(PartialEq, Eq)]
 enum TrustRecord {
     Link(PathBuf),
-    Hash(Vec<u8>),
+    Sidecar(Vec<u8>),
 }
 
 impl ProbeState {
@@ -53,7 +53,7 @@ impl ProbeState {
                 let path = directory.join(name);
                 match record {
                     TrustRecord::Link(target) => symlink(target, path),
-                    TrustRecord::Hash(hash) => fs::write(path, hash),
+                    TrustRecord::Sidecar(bytes) => fs::write(path, bytes),
                 }
                 .map_err(|_| failure())?;
             }
@@ -107,17 +107,22 @@ fn trust_records(state: &Path) -> Result<BTreeMap<OsString, TrustRecord>, Fail> 
         Ok(metadata) if metadata.is_dir() => (),
         _ => return Err(failure()),
     }
-    // Preserve both native path trust and content-bound trust. Other sidecar
-    // types need their own proof.
+    // File-scoped trust can include an empty .file marker beside the .hash.
+    // Preserve both in the probe, including their original names.
     fs::read_dir(directory)
         .map_err(|_| failure())?
         .map(|entry| {
             let entry = entry.map_err(|_| failure())?;
             let name = entry.file_name();
             let filename = name.as_encoded_bytes();
-            let stem = filename.strip_suffix(b".hash");
+            let (stem, size) = if let Some(stem) = filename.strip_suffix(b".hash") {
+                (stem, Some(64))
+            } else if let Some(stem) = filename.strip_suffix(b".file") {
+                (stem, Some(0))
+            } else {
+                (filename, None)
+            };
             let identity = stem
-                .unwrap_or(filename)
                 .rsplit(|byte| *byte == b'-')
                 .next()
                 .ok_or_else(failure)?;
@@ -127,17 +132,17 @@ fn trust_records(state: &Path) -> Result<BTreeMap<OsString, TrustRecord>, Fail> 
                 return Err(failure());
             }
             let path = entry.path();
-            let record = if stem.is_some() {
-                let mut hash = Vec::new();
+            let record = if let Some(size) = size {
+                let mut bytes = Vec::new();
                 read_native_file(&path)
                     .map_err(|_| failure())?
-                    .take(65)
-                    .read_to_end(&mut hash)
+                    .take(size as u64 + 1)
+                    .read_to_end(&mut bytes)
                     .map_err(|_| failure())?;
-                if hash.len() != 64 || !hash.iter().all(u8::is_ascii_hexdigit) {
+                if bytes.len() != size || !bytes.iter().all(u8::is_ascii_hexdigit) {
                     return Err(failure());
                 }
-                TrustRecord::Hash(hash)
+                TrustRecord::Sidecar(bytes)
             } else {
                 let target = fs::read_link(path).map_err(|_| failure())?;
                 if !target.is_absolute() {

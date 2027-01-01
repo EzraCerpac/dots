@@ -85,7 +85,7 @@ Each option is optional.
 <summary>Install with mise instead</summary>
 
 ```sh
-mise use -g github:EzraCerpac/dots@0.6.2
+mise use -g github:EzraCerpac/dots@0.6.3
 ```
 
 `dots --version` prints the version and how it was installed.
